@@ -27,7 +27,9 @@ concurrency:
 jobs:
   test-linux:
     if: github.event_name != 'pull_request' || github.head_ref != 'dev'
-    runs-on: ubuntu-latest
+    # ubuntu-latest moved to 26.04, where setup-python has no 3.9 build; pyproject
+    # still declares requires-python >=3.9, so keep 3.9 on an image that has it.
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python-version: ["3.9", "3.11", "3.13"]
