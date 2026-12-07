@@ -7,7 +7,9 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from index_content_gap import rewrite_indexed_column
 from mempalace.snapshot_errors import PalaceSnapshotError
 from mempalace.snapshot_verification import sqlite_check
 
@@ -25,14 +27,15 @@ def main():
             "INSERT INTO entries VALUES (1, 'one'), (2, 'two');"
             "CREATE INDEX by_value ON entries(value);"
         )
-        page_size = writer.execute("PRAGMA page_size").fetchone()[0]
-        root_page = writer.execute(
-            "SELECT rootpage FROM sqlite_schema WHERE name='by_value'"
-        ).fetchone()[0]
     if args.broken:
-        with database.open("r+b") as stream:
-            stream.seek((root_page - 1) * page_size + 3)
-            stream.write(b"\x00\x00" + page_size.to_bytes(2, "big"))
+        rewrite_indexed_column(
+            database,
+            table="entries",
+            index_name="by_value",
+            column="value",
+            rowid=1,
+            new_value="zzz",
+        )
         with closing(sqlite3.connect(database)) as reader:
             assert reader.execute("PRAGMA quick_check").fetchone()[0] == "ok"
     try:

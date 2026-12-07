@@ -435,6 +435,28 @@ def _snapshot_sqlite(source: Path, destination: Path, *, progress: bool = False)
     }
 
 
+def _recorded_structure_compatible(
+    sqlite_result: dict[str, Any], actual: dict[str, Any]
+) -> dict[str, Any]:
+    """Accept a deferred manifest that predates the structure witness.
+
+    ``origin/dev`` ``verify=False`` wrote ``sqliteSnapshot`` without
+    ``structure``. Absence is not a mismatch. A recorded witness that differs
+    from the staged catalog still fails closed. ``quick_check`` remains the
+    corruption gate for both shapes. See SQLite's backup API and this fork's
+    copy-only verifier; upstream repair PR 2628 is a writable retry and is not
+    used here.
+    """
+    if "structure" not in sqlite_result:
+        return {
+            **sqlite_result,
+            "structureProof": "legacy-manifest-without-recorded-structure",
+        }
+    if sqlite_result["structure"] != actual:
+        raise PalaceSnapshotError("snapshot SQLite structural check mismatch")
+    return sqlite_result
+
+
 def _validate_sqlite_structure(source: Path, destination: Path) -> dict[str, Any]:
     from .snapshot_verification import sqlite_structure
 
@@ -977,8 +999,7 @@ def verify_staged_snapshot(staging_dir: str | os.PathLike[str]) -> dict[str, Any
         from .snapshot_verification import sqlite_structure
 
         structure = sqlite_structure(staged_sqlite.resolve())
-        if sqlite_result.get("structure") != structure:
-            raise PalaceSnapshotError("snapshot SQLite structural check mismatch")
+        sqlite_result = _recorded_structure_compatible(sqlite_result, structure)
         integrity = "deferred-weekly"
     except PalaceSnapshotError as exc:
         return _write_failure(str(exc), integrity_result="failed")

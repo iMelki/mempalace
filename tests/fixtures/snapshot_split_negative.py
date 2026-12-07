@@ -8,7 +8,9 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from index_content_gap import rewrite_indexed_column
 from mempalace import backup_snapshot as backup
 from mempalace.snapshot_verification import (
     WEEKLY_FILENAME,
@@ -58,6 +60,7 @@ def weekly_gate(directory, database, page_size, page, broken):
             "integrityCheck": "ok",
             "snapshotReceiptSha256": backup.sha256_file(receipt_path),
             "databaseSha256": digest,
+            "generatedAt": utc_now(),
             "finishedAt": utc_now(),
         }
         (directory / WEEKLY_FILENAME).write_text(json.dumps(weekly))
@@ -86,15 +89,18 @@ def structure_gate(directory, database, page_size, page, broken):
 
 def full_gate(directory, database, page_size, page, broken):
     if broken:
-        with database.open("r+b") as stream:
+        rewrite_indexed_column(
+            database,
+            table="entries",
+            index_name="by_value",
+            column="value",
+            rowid=1,
+            new_value="zzz",
+        )
+        with database.open("rb") as stream:
             stream.seek((page - 1) * page_size + 3)
-            stream.write(b"\x00\x00" + page_size.to_bytes(2, "big"))
+            assert int.from_bytes(stream.read(2), "big") > 0
         assert backup._sqlite_quick_check(database) == "ok"
-        with closing(sqlite3.connect(database)) as reader:
-            assert reader.execute(
-                "SELECT COUNT(value) FROM entries INDEXED BY by_value"
-            ).fetchone() == (0,)
-            assert reader.execute("SELECT COUNT(*) FROM entries NOT INDEXED").fetchone() == (2,)
     sqlite_check(database, "integrity_check")
 
 

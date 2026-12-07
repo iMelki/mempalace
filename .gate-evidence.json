@@ -151,12 +151,12 @@
       "description": "Copy-only weekly-full verification",
       "negativeFixture": "tests/fixtures/snapshot_split_negative.py",
       "observedFailure": {
-        "date": "2026-10-11",
+        "date": "2026-10-13",
         "command": "python -B tests/fixtures/snapshot_split_negative.py --gate weekly-full --broken",
         "exitCode": 1,
-        "output": "PalaceSnapshotError: snapshot SQLite integrity check did not return ok: [('row 1 missing from index by_value',), ('row 2 missing from index by_value',), ('wrong # of entries in index by_value',)]",
-        "reason": "PalaceSnapshotError: snapshot SQLite integrity check did not return ok: [('row 1 missing from index by_value',), ('row 2 missing from index by_value',), ('wrong # of entries in index by_value',)]",
-        "restoredPass": "python -B tests/fixtures/snapshot_split_negative.py --gate weekly-full; exit 0; PASS: weekly-full restored input accepted"
+        "output": "PalaceSnapshotError: snapshot SQLite integrity check did not return ok: [('row 1 missing from index by_value',)]",
+        "reason": "The emptied-leaf fixture is not portable: hosted quick_check already reports wrong # of entries in index (Actions run 38326044856). The replacement rewrites one indexed value, keeps the index cell count above zero, and leaves quick_check ok. Production integrity_check still rejects row 1 missing from index by_value.",
+        "restoredPass": "python -B tests/fixtures/snapshot_split_negative.py --gate weekly-full; exit 0; PASS: weekly-full restored input accepted. Same-day quick, weekly and structure gates: broken exit 1 for btreeInitPage, weekly-integrity-receipt-missing, and schema hash mismatch; restored exit 0."
       }
     },
     {
@@ -207,11 +207,11 @@
       "description": "Production sqlite_check rejects missing index rows that quick_check admits.",
       "negativeFixture": "tests/fixtures/snapshot_integrity_negative.py",
       "observedFailure": {
-        "date": "2026-10-12",
+        "date": "2026-10-13",
         "command": "python -B tests/fixtures/snapshot_integrity_negative.py --broken",
         "exitCode": 1,
-        "output": "PalaceSnapshotError: snapshot SQLite integrity check did not return ok: [('row 1 missing from index by_value',), ('row 2 missing from index by_value',), ('wrong # of entries in index by_value',)]",
-        "reason": "A real empty index passes quick_check, while production sqlite_check reads and rejects every integrity verdict.",
+        "output": "PalaceSnapshotError: snapshot SQLite integrity check did not return ok: [('row 1 missing from index by_value',)]",
+        "reason": "Same portable index-content gap as snapshot-weekly-full-integrity. The broken catalog keeps its index btree and passes quick_check; production sqlite_check rejects the missing index row. The prior emptied-leaf output is not what this fixture emits.",
         "restoredPass": "python -B tests/fixtures/snapshot_integrity_negative.py; exit 0; PASS: full snapshot integrity check accepted the restored index"
       }
     },
@@ -758,6 +758,36 @@
         "output": "AssertionError: lease interrupt probe discarded the existing trace observer",
         "reason": "The fixture verifies exactly two restoration sites, then replaces them with sys.settrace(None) in an in-memory test copy. The actual interruption assertion passes, but observer custody fails. No production source, live marker or file is mutated by the break.",
         "restoredPass": "& $c77Python tests/fixtures/snapshot_trace_custody_probe.py (Join-Path $c77Temp 'restored'); exit 0; PASS: 6 interruption cases restore the observer and trace a later source call"
+      }
+    },
+    {
+      "id": "snapshot-weekly-timestamp-type",
+      "path": "mempalace/snapshot_verification.py",
+      "description": "Weekly finishedAt and generatedAt must be non-empty strings before parsing; null or numeric values return status invalid.",
+      "negativeFixture": "tests/test_snapshot_review79_round4.py",
+      "observedFailure": {
+        "date": "2026-10-13",
+        "command": "python -B -m pytest -q --tb=line tests/test_snapshot_review79_round4.py tests/test_snapshot_integrity_contract.py tests/test_snapshot_quick_weekly.py",
+        "exitCode": 1,
+        "sourceHead": "4c324b7bdf62f9f5a52b84eabbaf0e6e76374729",
+        "output": "11 failed, 4 passed in 28.54s against the 4c324b7b modules. finishedAt null and int: AttributeError replace at snapshot_verification.py:366. generatedAt null and int with no failure file: status complete (test KeyError problem). Failure-file generatedAt null and int: AttributeError replace at line 335. CLI exit 1 with Traceback. Rerun: AttributeError at line 366 escaped verify_weekly_snapshot. Naive finishedAt was invalid with can't subtract offset-naive and offset-aware datetimes, and the timezone phrase was absent. Naive generatedAt was accepted as complete.",
+        "reason": "weekly_status and newer_weekly_failure called str.replace on JSON timestamps. AttributeError is outside the weekly_status and verify_weekly_snapshot except tuples, so a null or numeric finishedAt crashed receipt readback, the CLI, and a weekly re-run. A null or numeric generatedAt was accepted as complete unless a matching failure file existed. A timezone-naive finishedAt became a TypeError that did not name the timezone.",
+        "restoredPass": "Same three files on the repaired modules: 47 passed in 59.21s, exit 0. Null, numeric and naive finishedAt and generatedAt return status invalid and name the field. CLI exits 2 with no Traceback. A weekly re-run replaces a null finishedAt sidecar. The split weekly fixture's healthy receipt now includes generatedAt, matching weekly_result; --gate weekly restored exit 0 and --broken exit 1 weekly-integrity-receipt-missing."
+      }
+    },
+    {
+      "id": "snapshot-legacy-deferred-structure",
+      "path": "mempalace/backup_snapshot.py",
+      "description": "A deferred manifest with no recorded SQLite structure stays complete. A recorded structure that differs is still a mismatch, and a damaged catalog still fails quick_check.",
+      "negativeFixture": "tests/test_snapshot_review79_round4.py",
+      "observedFailure": {
+        "date": "2026-10-13",
+        "command": "python -B -m pytest -q --tb=short tests/test_snapshot_review79_round4.py -k legacy_deferred_manifest_without_structure",
+        "exitCode": 1,
+        "sourceHead": "4c324b7bdf62f9f5a52b84eabbaf0e6e76374729",
+        "output": "1 failed in 4.21s. verification message is snapshot SQLite structural check mismatch and status is failed.",
+        "reason": "4c324b7b compared a missing structure key with the staged witness and rewrote a healthy deferred copy as a structural mismatch. The repaired helper records structureProof legacy-manifest-without-recorded-structure when the key is absent. A present witness that differs still raises the same mismatch, and a damaged page still fails quick_check before that comparison.",
+        "restoredPass": "Included in the repaired three-file run: 47 passed in 59.21s, exit 0. The legacy manifest case returns status complete, quickCheck ok, and the legacy structureProof."
       }
     }
   ]

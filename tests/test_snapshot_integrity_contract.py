@@ -6,6 +6,7 @@ from contextlib import closing
 
 import pytest
 
+from index_content_gap import rewrite_indexed_column
 from mempalace import backup_snapshot
 from mempalace import snapshot_verification
 from mempalace.snapshot_verification import sqlite_check
@@ -59,12 +60,22 @@ def test_full_integrity_rejects_index_damage_that_quick_check_accepts(tmp_path):
         root_page = writer.execute(
             "SELECT rootpage FROM sqlite_schema WHERE name='by_value'"
         ).fetchone()[0]
-    # Turn the otherwise valid index leaf into an empty leaf. Table rows still exist.
-    with database.open("r+b") as stream:
+    # Same entry count, wrong key. An emptied leaf is not portable: newer
+    # quick_check already reports "wrong # of entries in index".
+    rewrite_indexed_column(
+        database,
+        table="entries",
+        index_name="by_value",
+        column="value",
+        rowid=1,
+        new_value="zzz",
+    )
+    with database.open("rb") as stream:
         stream.seek((root_page - 1) * page_size + 3)
-        stream.write(b"\x00\x00" + page_size.to_bytes(2, "big"))
+        assert int.from_bytes(stream.read(2), "big") > 0
     with closing(sqlite3.connect(database)) as reader:
         assert reader.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert reader.execute("SELECT value FROM entries WHERE id=1").fetchone() == ("zzz",)
     with pytest.raises(
         backup_snapshot.PalaceSnapshotError, match="integrity check did not return ok"
     ):

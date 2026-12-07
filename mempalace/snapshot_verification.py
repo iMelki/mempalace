@@ -319,6 +319,25 @@ def verify_weekly_snapshot(backup_root, *, palace_path, budget_seconds=7200):
     return result
 
 
+def timestamp_text(value, field):
+    """JSON null and numbers are not timestamps; reject them before str methods."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field} must be a non-empty string")
+    return value
+
+
+def parse_timestamp(value, field):
+    """Require a non-empty ISO-8601 timestamp that carries a timezone."""
+    text = timestamp_text(value, field)
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{field} is not an ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{field} must include a timezone")
+    return parsed
+
+
 def newer_weekly_failure(receipt_path, expected, weekly):
     """A saved failure for this receipt supersedes older complete proof."""
     root = receipt_path.parent.parent
@@ -332,8 +351,8 @@ def newer_weekly_failure(receipt_path, expected, weekly):
             raise ValueError("unexpected weekly failure schema")
         if failure.get("snapshotReceiptSha256") != expected or failure.get("status") != "error":
             continue
-        failed_at = datetime.fromisoformat(failure["generatedAt"].replace("Z", "+00:00"))
-        checked_at = datetime.fromisoformat(weekly["generatedAt"].replace("Z", "+00:00"))
+        failed_at = parse_timestamp(failure.get("generatedAt"), "generatedAt")
+        checked_at = parse_timestamp(weekly.get("generatedAt"), "generatedAt")
         if failed_at >= checked_at:
             return {"status": "failed", "problem": failure.get("message", "receipt write failed")}
     return None
@@ -351,6 +370,7 @@ def weekly_status(receipt_path, snapshot):
         if weekly.get("schema") != WEEKLY_SCHEMA:
             raise ValueError("unexpected weekly schema")
         expected = "sha256:" + hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+        parse_timestamp(weekly.get("generatedAt"), "generatedAt")
         failure = newer_weekly_failure(receipt_path, expected, weekly)
         if failure is not None:
             return failure
@@ -362,9 +382,8 @@ def weekly_status(receipt_path, snapshot):
             return {"status": "failed", "problem": weekly.get("message", "full check incomplete")}
         if weekly.get("databaseSha256") != database_hash:
             raise ValueError("weekly database identity mismatch")
-        age = datetime.now(timezone.utc) - datetime.fromisoformat(
-            weekly["finishedAt"].replace("Z", "+00:00")
-        )
+        finished = parse_timestamp(weekly.get("finishedAt"), "finishedAt")
+        age = datetime.now(timezone.utc) - finished
         if age.total_seconds() < 0 or age.total_seconds() > 7 * 86400:
             return {"status": "stale", "problem": "weekly-integrity-receipt-outside-seven-days"}
         return {"status": "complete", "finishedAt": weekly["finishedAt"]}

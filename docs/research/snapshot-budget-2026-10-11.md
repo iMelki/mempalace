@@ -200,6 +200,13 @@ accepts it, while the actual snapshot verifier exits 1 with `row 1 missing
 from index by_value`. Its restored input exits 0. The captures are recorded in
 the [gate ledger](../../.gate-evidence.json).
 
+2026-10-13 correction: that emptied leaf is not portable. Hosted CPython 3.13.15
+`quick_check` already reports `wrong # of entries in index` (PR #79, Actions
+run 38326044856). The retained gap rewrites one indexed column and restores the
+original index btree. [SQLite quick_check](https://sqlite.org/pragma.html#pragma_quick_check)
+documents that this check does not compare index content with table content.
+The full verifier still reports `row 1 missing from index by_value`.
+
 Bounded utilization scan: the snapshot helper covers inline and deferred
 verification. Independent readers in `evaluation_manifest.py`,
 `receipt_restart_probe.py`, and the archive-restore rehearsal require their own

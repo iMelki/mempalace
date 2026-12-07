@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-10-13 — Finish PR #79 snapshot review repairs
+
+- Treat a null, numeric, or timezone-naive weekly `finishedAt` or `generatedAt` as invalid, and let a later weekly run replace that sidecar.
+- Accept a deferred manifest that has no recorded SQLite structure. A recorded structure that does not match is still a mismatch, and `quick_check` still refuses a damaged catalog.
+- Prove the nightly/weekly detection gap by rewriting one indexed value and keeping the original index btree. An emptied index leaf is not portable: newer SQLite `quick_check` already rejects it.
+
 ## 2026-10-12 — Preserve coverage after snapshot interruption tests (PR #77)
 
 - Restore the borrowed trace observer after lease interruption tests and probe modes.

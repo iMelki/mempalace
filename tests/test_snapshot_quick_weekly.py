@@ -7,6 +7,7 @@ from contextlib import closing
 
 import pytest
 
+from index_content_gap import rewrite_indexed_column
 from mempalace import backup_snapshot as backup
 from test_backup_snapshot import _build_palace
 
@@ -99,13 +100,17 @@ def test_weekly_full_check_rejects_missing_index_rows_that_nightly_accepts(tmp_p
     database = live / "chroma.sqlite3"
     with closing(sqlite3.connect(database)) as writer, writer:
         writer.execute("CREATE INDEX by_embedding_id ON embeddings(embedding_id)")
-        page_size = writer.execute("PRAGMA page_size").fetchone()[0]
-        page = writer.execute(
-            "SELECT rootpage FROM sqlite_schema WHERE name='by_embedding_id'"
-        ).fetchone()[0]
-    with database.open("r+b") as stream:
-        stream.seek((page - 1) * page_size + 3)
-        stream.write(b"\x00\x00" + page_size.to_bytes(2, "big"))
+        row = writer.execute(
+            "SELECT id, embedding_id FROM embeddings ORDER BY id LIMIT 1"
+        ).fetchone()
+    rewrite_indexed_column(
+        database,
+        table="embeddings",
+        index_name="by_embedding_id",
+        column="embedding_id",
+        rowid=row[0],
+        new_value="x" * len(row[1]),
+    )
     staging = tmp_path / "generations" / "one"
     receipt = backup.stage_palace_snapshot(live, staging, use_maintenance_marker=False)
     assert receipt["sqliteSnapshot"]["quickCheck"] == "ok"
