@@ -899,8 +899,8 @@ def add_drawer(
     to amortize the embedding model's forward-pass cost across chunks.
 
     The write holds the exclusive palace write lock of the palace the collection came
-    from: a collection returned by ``get_collection`` knows its palace (its origin, the
-    canonical path captured when it was opened). The lock is bound to that origin. ``palace_path`` is optional and only a cross-check: when
+    from: a collection returned by ``get_collection`` knows its palace (its origin). The
+    lock is bound to that origin. ``palace_path`` is optional and only a cross-check: when
     given it must resolve to the same palace, or the call is refused with ``ValueError``.
     A collection whose origin cannot be verified (a bare ``chromadb`` collection, or an
     origin that is not an existing directory) is refused too, never written unlocked.
@@ -912,11 +912,8 @@ def add_drawer(
             "add_drawer refused: the collection has no verifiable palace origin. Pass a "
             "collection returned by get_collection()."
         )
-    # The origin was resolved once, when the collection was opened. Lock exactly that
-    # directory; never resolve the collection's path again here, where a chdir or a
-    # retargeted symlink could point the lock at a different palace than the write.
-    palace = str(origin)
-    if palace_path is not None and _canonical_palace_path(palace_path) != os.path.normcase(palace):
+    palace = _canonical_palace_path(origin)
+    if palace_path is not None and _canonical_palace_path(palace_path) != palace:
         raise ValueError(
             "add_drawer refused: palace_path does not match the palace the collection "
             "belongs to, so the lock would not cover the write."
