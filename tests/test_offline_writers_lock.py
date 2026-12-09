@@ -12,6 +12,7 @@ import pytest
 
 from mempalace import cli, dedup, repair
 from mempalace.miner import add_drawer
+from mempalace.palace_identity import PalaceIdentityError, capture_palace_identity
 from mempalace.palace import (
     MineAlreadyRunning,
     PalaceWriteLocked,
@@ -267,7 +268,7 @@ def test_cli_main_turns_the_refusal_into_a_clean_exit(held_palace, monkeypatch, 
 
 def test_add_drawer_refuses_while_the_palace_lock_is_held(held_palace):
     collection = MagicMock()
-    collection._origin.palace_path = str(held_palace)
+    collection._origin.identity = capture_palace_identity(held_palace)
 
     with pytest.raises(PalaceWriteLocked):
         add_drawer(collection, "w", "r", "content", str(held_palace / "src.md"), 0, "agent")
@@ -286,14 +287,17 @@ def test_add_drawer_refuses_a_collection_with_no_verified_palace():
 
 def _collection_of(palace):
     collection = MagicMock(spec=["upsert", "_origin"])
-    collection._origin.palace_path = str(palace)
+    collection._origin.identity = capture_palace_identity(palace)
     return collection
 
 
-def test_add_drawer_refuses_an_origin_that_is_not_an_existing_directory(tmp_path):
-    collection = _collection_of(tmp_path / "gone")
+def test_add_drawer_refuses_an_origin_that_is_no_longer_an_existing_directory(tmp_path):
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    collection = _collection_of(gone)
+    gone.rmdir()
 
-    with pytest.raises(ValueError, match="no verifiable palace origin"):
+    with pytest.raises(PalaceIdentityError, match="can no longer be read"):
         add_drawer(collection, "w", "r", "content", "src.md", 0, "agent")
 
     collection.upsert.assert_not_called()

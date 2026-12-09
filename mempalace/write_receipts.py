@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
+from .palace_identity import PalaceIdentity
 from .version import __version__
 
 RECEIPT_SCHEMA = "mempalace-source-write-receipt/v1"
@@ -137,18 +138,25 @@ class ReceiptDurabilityError(ReceiptRecoveryError):
 
 @contextmanager
 def managed_write_scope(
-    palace_path: Union[str, os.PathLike],
+    palace_path: Union[str, os.PathLike, PalaceIdentity],
     *,
-    lock_factory: Callable[[str], Any],
+    lock_factory: Callable[[Any], Any],
 ):
     """Hold the exclusive palace lock and expose private mutation authority.
 
     This is an in-process trusted-adapter boundary, not a Chroma transaction.
     Nested scopes for the same palace reuse the already-held cross-process lock.
+    A :class:`PalaceIdentity` is used as captured, never resolved again: it is handed to
+    ``lock_factory`` as is and verified when a nested scope reuses the held lock.
     """
-    resolved = Path(palace_path).expanduser().resolve()
+    identity = palace_path if isinstance(palace_path, PalaceIdentity) else None
+    resolved = (
+        Path(identity.path) if identity is not None else Path(palace_path).expanduser().resolve()
+    )
     current = _MANAGED_WRITE_SCOPE.get()
     if current is not None:
+        if identity is not None:
+            identity.verify()
         if current.palace_path != resolved:
             raise ReceiptRecoveryError(
                 "one process context cannot mutate two palaces under one managed lock"
@@ -156,7 +164,7 @@ def managed_write_scope(
         yield current
         return
 
-    with lock_factory(str(resolved)):
+    with lock_factory(identity if identity is not None else str(resolved)):
         state = _ManagedWriteScope(
             authority=_MANAGED_WRITE_AUTHORITY,
             palace_path=resolved,

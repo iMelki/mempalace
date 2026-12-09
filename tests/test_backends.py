@@ -6,6 +6,7 @@ from typing import Optional
 import chromadb
 import pytest
 
+from mempalace.palace_identity import palace_key
 from mempalace.backends import (
     EmbeddingVisibilityError,
     GetResult,
@@ -279,8 +280,8 @@ def test_chroma_cache_invalidates_when_db_file_missing(tmp_path):
     st = db_file.stat()
 
     sentinel = object()
-    backend._clients[str(palace_path)] = sentinel
-    backend._freshness[str(palace_path)] = (st.st_ino, st.st_mtime)
+    backend._clients[palace_key(palace_path)] = sentinel
+    backend._freshness[palace_key(palace_path)] = (st.st_ino, st.st_mtime)
 
     # Simulate a rebuild mid-flight: chroma.sqlite3 goes away. Safe to unlink
     # because nothing in this test is holding an OS handle on the file.
@@ -294,7 +295,7 @@ def test_chroma_cache_invalidates_when_db_file_missing(tmp_path):
     # not frozen at the pre-rebuild value). The stale cached sentinel would
     # have served wrong data if returned.
     assert new_client is not sentinel
-    assert backend._freshness[str(palace_path)] != prior_freshness
+    assert backend._freshness[palace_key(palace_path)] != prior_freshness
 
 
 def test_chroma_cache_picks_up_db_created_after_first_open(tmp_path):
@@ -307,8 +308,8 @@ def test_chroma_cache_picks_up_db_created_after_first_open(tmp_path):
     # palace when chroma.sqlite3 did not exist yet. Freshness (0, 0.0) is the
     # signal that the DB was absent at cache time.
     sentinel = object()
-    backend._clients[str(palace_path)] = sentinel
-    backend._freshness[str(palace_path)] = (0, 0.0)
+    backend._clients[palace_key(palace_path)] = sentinel
+    backend._freshness[palace_key(palace_path)] = (0, 0.0)
 
     # The DB file now appears (real chromadb would have created it by now).
     # Use a real chromadb call so _fix_blob_seq_ids and PersistentClient succeed.
@@ -320,21 +321,22 @@ def test_chroma_cache_picks_up_db_created_after_first_open(tmp_path):
     # Next _client() call must detect the 0 → nonzero transition and rebuild.
     refreshed = backend._client(str(palace_path))
     assert refreshed is not sentinel
-    assert backend._freshness[str(palace_path)] != (0, 0.0)
+    assert backend._freshness[palace_key(palace_path)] != (0, 0.0)
 
 
 def test_close_palace_calls_supported_client_close(tmp_path):
     backend = ChromaBackend()
     palace_path = str(tmp_path / "palace")
     client = _ClosableClient()
-    backend._clients[palace_path] = client
-    backend._freshness[palace_path] = (1, 2.0)
+    key = palace_key(palace_path)
+    backend._clients[key] = client
+    backend._freshness[key] = (1, 2.0)
 
     backend.close_palace(palace_path)
 
     assert client.close_calls == 1
-    assert palace_path not in backend._clients
-    assert palace_path not in backend._freshness
+    assert key not in backend._clients
+    assert key not in backend._freshness
 
 
 def test_close_releases_each_distinct_cached_client_once():
@@ -1036,9 +1038,9 @@ def test_a_superseded_client_is_released_only_after_its_replacement_exists(tmp_p
     Path(palace_path, "chroma.sqlite3").write_bytes(b"")
 
     first = _ClosableClient()
-    backend._clients[palace_path] = first
+    backend._clients[palace_key(palace_path)] = first
     # Freshness deliberately stale so the next call decides to replace.
-    backend._freshness[palace_path] = (1, 1.0)
+    backend._freshness[palace_key(palace_path)] = (1, 1.0)
 
     events = []
 
@@ -1198,7 +1200,7 @@ def test_repeated_writes_do_not_accumulate_chroma_clients(tmp_path, monkeypatch)
     for step in range(6):
         backend._client(palace_path)
         # Each loop looks like another write moving the database's timestamp.
-        backend._freshness[palace_path] = (1, float(step))
+        backend._freshness[palace_key(palace_path)] = (1, float(step))
 
     assert len(live) == 1
 

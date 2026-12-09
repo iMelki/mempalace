@@ -14,6 +14,7 @@ import sys
 import time
 
 from .backends.chroma import ChromaBackend
+from .palace_identity import PalaceIdentity, resolve_palace_path
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -465,7 +466,7 @@ class MineAlreadyRunning(RuntimeError):
 
 
 @contextlib.contextmanager
-def mine_palace_lock(palace_path: str):
+def mine_palace_lock(palace_path):
     """Per-palace non-blocking lock around the full `mine` pipeline.
 
     The per-file `mine_lock` only protects delete+insert interleave for a
@@ -489,6 +490,11 @@ def mine_palace_lock(palace_path: str):
     raise MineAlreadyRunning so the caller can exit cleanly instead of
     piling up as a waiting worker.
 
+    ``palace_path`` is a path string (resolved once, here) or the :class:`PalaceIdentity`
+    a collection was opened on. An identity is never re-resolved: once the lock is held it
+    is verified, and the lock is refused with ``PalaceIdentityError`` if the directory is
+    no longer the one that was opened.
+
     Its lock-path sentinel persists for the same reason as ``mine_lock``:
     deleting a path while another process may still have the previous file
     identity open can split the cross-process exclusion boundary. Descriptor
@@ -496,8 +502,13 @@ def mine_palace_lock(palace_path: str):
     """
     lock_dir = os.path.join(os.path.expanduser("~"), ".mempalace", "locks")
     os.makedirs(lock_dir, exist_ok=True)
-    resolved = os.path.realpath(os.path.expanduser(palace_path))
-    lock_key_source = os.path.normcase(resolved)
+    if isinstance(palace_path, PalaceIdentity):
+        identity = palace_path
+        resolved, lock_key_source = identity.path, identity.key
+    else:
+        identity = None
+        resolved = resolve_palace_path(palace_path)
+        lock_key_source = os.path.normcase(resolved)
     palace_key = hashlib.sha256(lock_key_source.encode()).hexdigest()[:16]
     lock_path = os.path.join(lock_dir, f"mine_palace_{palace_key}.lock")
 
@@ -524,6 +535,8 @@ def mine_palace_lock(palace_path: str):
                 raise MineAlreadyRunning(
                     f"another `mempalace mine` is already running against {resolved}"
                 ) from exc
+        if identity is not None:
+            identity.verify()  # hold the lock first, then refuse if the directory moved
         yield
     finally:
         if acquired:
@@ -546,7 +559,7 @@ class PalaceWriteLocked(MineAlreadyRunning):
 
 
 @contextlib.contextmanager
-def exclusive_palace_writer(palace_path: str, *, operation: str):
+def exclusive_palace_writer(palace_path, *, operation: str):
     """Hold the managed palace write scope for an offline writer, or refuse.
 
     Offline tools (repair, dedup, compress) mutate the same Chroma database the miner
@@ -554,6 +567,9 @@ def exclusive_palace_writer(palace_path: str, *, operation: str):
     ``managed_write_scope`` instead of writing underneath a running writer, and they
     refuse with :class:`PalaceWriteLocked` when another writer already holds it.
     Nested use inside an already-held scope for the same palace reuses that scope.
+    ``palace_path`` may be the :class:`PalaceIdentity` a collection was opened on; it is
+    verified, not re-resolved, and a directory that moved is refused with
+    ``PalaceIdentityError``.
     """
     from .write_receipts import managed_write_scope
 
@@ -563,7 +579,7 @@ def exclusive_palace_writer(palace_path: str, *, operation: str):
     except MineAlreadyRunning as exc:
         raise PalaceWriteLocked(
             f"{operation} refused: another writer holds the palace write lock for "
-            f"{palace_path}. Wait for it to finish and run {operation} again."
+            f"{getattr(palace_path, 'path', palace_path)}. Wait for it to finish and run {operation} again."
         ) from exc
     with stack:
         yield

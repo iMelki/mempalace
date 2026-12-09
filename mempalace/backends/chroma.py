@@ -18,6 +18,13 @@ try:
 except ImportError:  # pragma: no cover - older chromadb versions
     _ChromaInvalidCollectionError = _ChromaNotFoundError
 
+from ..palace_identity import (
+    PalaceIdentity,
+    PalaceIdentityError,
+    capture_palace_identity,
+    palace_key,
+    resolve_palace_path,
+)
 from .base import (
     BaseBackend,
     BaseCollection,
@@ -772,31 +779,26 @@ def _as_list(v: Any) -> list:
     return [v]
 
 
-def _canonical_palace_path(path: Any) -> str:
-    """Resolve a palace path once, at open, to the directory it names right now.
-
-    A relative path depends on the working directory and a symlink or junction can be
-    retargeted later, so anything that must keep meaning "this palace" (the client cache,
-    the write lock, a reopen) uses this resolved form and never resolves the caller's
-    spelling again.
-    """
-    return os.path.realpath(os.fspath(path))
-
-
 @dataclass(frozen=True)
 class _CollectionOrigin:
     """Everything needed to fetch this collection again after a palace reopen.
 
-    ``palace_path`` is the canonical (resolved) palace directory captured when the
-    collection was opened. It is what the write lock and any reopen use.
-    ``requested_path`` keeps the caller's own spelling for callers that need it.
+    ``identity`` is the verified palace identity captured once, when the collection was
+    opened (see :mod:`mempalace.palace_identity`). The client lookup, a reopen and the
+    write lock all take it and refuse when it no longer verifies; none of them resolves a
+    path again. ``requested_path`` keeps the caller's own spelling for callers that need it.
     """
 
     backend: Any  # weakref.ref[ChromaBackend]; weak so a handle never pins a backend
-    palace_path: str
+    identity: PalaceIdentity
     collection_name: str
     ef_kwargs: dict = field(default_factory=dict)
     requested_path: Optional[str] = None
+
+    @property
+    def palace_path(self) -> str:
+        """The resolved palace directory captured at open."""
+        return self.identity.path
 
 
 class ChromaCollection(BaseCollection):
@@ -1045,7 +1047,9 @@ class ChromaCollection(BaseCollection):
         if backend is None:
             return False
         try:
-            return backend.reopen_palace_view(self._origin.palace_path)
+            return backend.reopen_palace_view(self._origin.identity)
+        except PalaceIdentityError:
+            raise  # the palace opened earlier cannot be verified: refuse, never rebind
         except Exception:
             logger.warning(
                 "reopening the palace to recover ChromaDB's vector view failed",
@@ -1088,7 +1092,7 @@ class ChromaBackend(BaseBackend):
 
     Maintains two caches:
 
-    * ``self._clients`` — ``palace_path -> PersistentClient`` for callers
+    * ``self._clients`` — ``palace_key -> PersistentClient`` for callers
       using the ``PalaceRef`` / :meth:`get_collection` path.
     * An inode+mtime freshness check absorbed from ``mcp_server._get_client``
       (merged via #757) ensuring a palace rebuild on disk is detected on the
@@ -1108,11 +1112,11 @@ class ChromaBackend(BaseBackend):
     )
 
     def __init__(self):
-        # palace_path -> PersistentClient
+        # palace_key (case-folded resolved path) -> PersistentClient
         self._clients: dict[str, Any] = {}
-        # palace_path -> (inode, mtime) of chroma.sqlite3 at cache time.
+        # palace_key -> (inode, mtime) of chroma.sqlite3 at cache time.
         self._freshness: dict[str, tuple[int, float]] = {}
-        # palace_path -> the collection handles handed out for it, held weakly
+        # palace_key -> the collection handles handed out for it, held weakly
         # so a handle a caller has dropped never keeps a palace alive. Used to
         # re-point live handles after a palace is reopened; see
         # :meth:`reopen_palace_view`.
@@ -1163,8 +1167,12 @@ class ChromaBackend(BaseBackend):
 
         close_chroma_client(client, strict=True)
 
-    def _client(self, palace_path: str):
+    def _client(self, palace):
         """Return a cached ``PersistentClient``, rebuilding on inode/mtime change.
+
+        ``palace`` is a :class:`PalaceIdentity` (verified here, never re-resolved) or a
+        path string (resolved once, here). Everything below uses the one resolved
+        directory and its key; the caller's spelling is not looked at again.
 
         Handles the palace-rebuild case (repair/nuke/purge) by invalidating the
         cache when ``chroma.sqlite3`` changes on disk. Mirrors the semantics of
@@ -1206,16 +1214,22 @@ class ChromaBackend(BaseBackend):
 
             raise BackendClosedError("ChromaBackend has been closed")
 
-        palace_path = _canonical_palace_path(palace_path)  # one cache entry per real palace
-        cached = self._clients.get(palace_path)
-        cached_inode, cached_mtime = self._freshness.get(palace_path, (0, 0.0))
+        if isinstance(palace, PalaceIdentity):
+            identity = palace.verify()  # refuse rather than open a directory that moved
+            palace_path, key = identity.path, identity.key
+        else:
+            identity = None
+            palace_path = resolve_palace_path(palace)
+            key = os.path.normcase(palace_path)  # one cache entry per real palace
+        cached = self._clients.get(key)
+        cached_inode, cached_mtime = self._freshness.get(key, (0, 0.0))
         current_inode, current_mtime = self._db_stat(palace_path)
 
         db_path = os.path.join(palace_path, "chroma.sqlite3")
         # DB was present when cache was built but is now missing → invalidate.
         if cached is not None and not os.path.isfile(db_path):
-            self._clients.pop(palace_path, None)
-            self._freshness.pop(palace_path, None)
+            self._clients.pop(key, None)
+            self._freshness.pop(key, None)
             cached = None
             cached_inode, cached_mtime = 0, 0.0
 
@@ -1231,18 +1245,24 @@ class ChromaBackend(BaseBackend):
 
         superseded = None
         if cached is not None and (inode_changed or mtime_changed or mtime_appeared):
-            superseded = self._clients.pop(palace_path, None)
-            self._freshness.pop(palace_path, None)
+            superseded = self._clients.pop(key, None)
+            self._freshness.pop(key, None)
             cached = None
 
         if cached is None:
             ChromaBackend._prepare_palace_for_open(palace_path)
             cached = chromadb.PersistentClient(path=palace_path)
-            self._clients[palace_path] = cached
+            if identity is not None:
+                try:
+                    identity.verify()  # the directory must still be the one just opened
+                except PalaceIdentityError:
+                    self._close_client(cached)
+                    raise
+            self._clients[key] = cached
             # Re-stat after the client constructor runs: chromadb creates
             # chroma.sqlite3 lazily, so the stat captured before the call
             # may still be (0, 0.0) on first open.
-            self._freshness[palace_path] = self._db_stat(palace_path)
+            self._freshness[key] = self._db_stat(palace_path)
 
         # Give the superseded client's ChromaDB reference back, but only AFTER
         # the replacement has taken its own. Closing first would drop the
@@ -1361,21 +1381,22 @@ class ChromaBackend(BaseBackend):
         requested_path = palace_ref.local_path
         if requested_path is None:
             raise PalaceNotFoundError("ChromaBackend requires PalaceRef.local_path")
-        # Resolve once, here; the client cache, the handle registry and the origin all
-        # key on this canonical path so a chdir or a retargeted symlink cannot move them.
-        palace_path = _canonical_palace_path(requested_path)
-
-        if not create and not os.path.isdir(palace_path):
-            raise PalaceNotFoundError(palace_path)
+        # Resolve once, here, into one verified identity. The client lookup, the handle
+        # registry, the origin and (through the origin) a reopen and the write lock all
+        # carry this identity, so a chdir or a retargeted symlink cannot move any of them.
+        try:
+            identity = capture_palace_identity(requested_path, create=create)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise PalaceNotFoundError(exc.filename or os.fspath(requested_path)) from exc
+        palace_path = identity.path
 
         if create:
-            os.makedirs(palace_path, exist_ok=True)
             try:
                 os.chmod(palace_path, 0o700)
             except (OSError, NotImplementedError):
                 pass
 
-        client = self._client(palace_path)
+        client = self._client(identity)
         hnsw_space = "cosine"
         if options and isinstance(options, dict):
             hnsw_space = options.get("hnsw_space", hnsw_space)
@@ -1403,17 +1424,22 @@ class ChromaBackend(BaseBackend):
             collection,
             origin=_CollectionOrigin(
                 backend=weakref.ref(self),
-                palace_path=palace_path,
+                identity=identity,
                 collection_name=collection_name,
                 ef_kwargs=ef_kwargs,
                 requested_path=os.fspath(requested_path),
             ),
         )
-        self._handles.setdefault(palace_path, weakref.WeakSet()).add(handle)
+        self._handles.setdefault(identity.key, weakref.WeakSet()).add(handle)
         return handle
 
-    def reopen_palace_view(self, palace_path: str) -> bool:
+    def reopen_palace_view(self, palace) -> bool:
         """Close and reopen one palace, re-pointing every live handle at it.
+
+        ``palace`` is the :class:`PalaceIdentity` a collection was opened on, or a path
+        string (resolved once, here). An identity that no longer verifies is refused with
+        :class:`PalaceIdentityError` before anything is closed: a palace is never rebound
+        to a directory other than the one that was opened.
 
         This exists for one measured ChromaDB fault: a live palace that can
         still read a row's document and metadata but has lost the ability to
@@ -1432,12 +1458,18 @@ class ChromaBackend(BaseBackend):
         """
         if self._closed:
             return False
-        palace_path = _canonical_palace_path(palace_path)
-        if palace_path not in self._clients:
+        if isinstance(palace, PalaceIdentity):
+            identity = palace.verify()
+        else:
+            try:
+                identity = capture_palace_identity(palace)
+            except OSError:
+                return False  # no such palace directory: nothing cached to reopen
+        if identity.key not in self._clients:
             return False
-        self.close_palace(palace_path)
-        client = self._client(palace_path)
-        for handle in list(self._handles.get(palace_path, ())):
+        self.close_palace(identity)
+        client = self._client(identity)
+        for handle in list(self._handles.get(identity.key, ())):
             try:
                 handle._rebind(client)
             except Exception:
@@ -1449,13 +1481,17 @@ class ChromaBackend(BaseBackend):
         return True
 
     def close_palace(self, palace) -> None:
-        """Close cached handles for ``palace``. Accepts ``PalaceRef`` or legacy path str."""
+        """Close cached handles for ``palace``.
+
+        Accepts a ``PalaceRef``, a :class:`PalaceIdentity` or a legacy path str. A path is
+        resolved once, to the same key every cache entry uses.
+        """
         path = palace.local_path if isinstance(palace, PalaceRef) else palace
         if path is None:
             return
-        path = _canonical_palace_path(path)
-        client = self._clients.pop(path, None)
-        self._freshness.pop(path, None)
+        key = path.key if isinstance(path, PalaceIdentity) else palace_key(path)
+        client = self._clients.pop(key, None)
+        self._freshness.pop(key, None)
         if client is not None:
             self._close_client(client)
 

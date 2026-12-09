@@ -38,6 +38,7 @@ from .mine_exclusions import (
     load_variant_settings,
     read_project_config,
 )
+from .palace_identity import PalaceIdentity, palace_key
 from .receipt_verifier import ReceiptVerificationError, verify_receipt
 from .mine_progress import (
     MineManifestDrift,
@@ -877,11 +878,6 @@ def _build_drawer_metadata(
     return metadata
 
 
-def _canonical_palace_path(path) -> str:
-    """The form used to compare two palace paths: user-expanded, resolved, case-folded."""
-    return os.path.normcase(os.path.realpath(os.path.expanduser(str(path))))
-
-
 def add_drawer(
     collection,
     wing: str,
@@ -899,24 +895,23 @@ def add_drawer(
     to amortize the embedding model's forward-pass cost across chunks.
 
     The write holds the exclusive palace write lock of the palace the collection came
-    from: a collection returned by ``get_collection`` knows its palace (its origin, the
-    canonical path captured when it was opened). The lock is bound to that origin. ``palace_path`` is optional and only a cross-check: when
+    from: a collection returned by ``get_collection`` carries the palace identity captured
+    when it was opened (its origin). The lock is bound to that identity, which is verified
+    and never resolved again. ``palace_path`` is optional and only a cross-check: when
     given it must resolve to the same palace, or the call is refused with ``ValueError``.
-    A collection whose origin cannot be verified (a bare ``chromadb`` collection, or an
-    origin that is not an existing directory) is refused too, never written unlocked.
+    A collection whose origin cannot be verified (a bare ``chromadb`` collection, or a
+    directory that is no longer the one the collection was opened on) is refused too
+    (``PalaceIdentityError``), never written unlocked.
     Raises ``PalaceWriteLocked`` when another writer holds the lock.
     """
-    origin = getattr(getattr(collection, "_origin", None), "palace_path", None)
-    if not origin or not os.path.isdir(str(origin)):
+    identity = getattr(getattr(collection, "_origin", None), "identity", None)
+    if not isinstance(identity, PalaceIdentity):
         raise ValueError(
             "add_drawer refused: the collection has no verifiable palace origin. Pass a "
             "collection returned by get_collection()."
         )
-    # The origin was resolved once, when the collection was opened. Lock exactly that
-    # directory; never resolve the collection's path again here, where a chdir or a
-    # retargeted symlink could point the lock at a different palace than the write.
-    palace = str(origin)
-    if palace_path is not None and _canonical_palace_path(palace_path) != os.path.normcase(palace):
+    identity.verify()  # refuse before reading or embedding anything for a moved palace
+    if palace_path is not None and palace_key(palace_path) != identity.key:
         raise ValueError(
             "add_drawer refused: palace_path does not match the palace the collection "
             "belongs to, so the lock would not cover the write."
@@ -931,7 +926,7 @@ def add_drawer(
     )
     from .palace import exclusive_palace_writer
 
-    with exclusive_palace_writer(palace, operation="add_drawer"):
+    with exclusive_palace_writer(identity, operation="add_drawer"):
         collection.upsert(documents=[content], ids=[drawer_id], metadatas=[metadata])
     return True
 
