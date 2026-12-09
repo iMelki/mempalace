@@ -23,6 +23,7 @@ from mempalace.convo_miner import _process_conversation_file
 from mempalace.miner import process_file
 from mempalace.normalize import normalize
 from mempalace.palace import MineAlreadyRunning, mine_palace_lock
+from mempalace.palace_identity import PalaceIdentity, capture_palace_identity
 from mempalace.provenance import managed_adapter_ingest
 from mempalace.receipt_verifier import load_and_validate_receipt, verify_receipt
 from mempalace.sources.base import (
@@ -54,6 +55,13 @@ from mempalace.write_receipts import (
 )
 
 _THREAD_TEST_TIMEOUT_SECONDS = 10.0
+
+
+def _locked_identity(target):
+    """What a lock factory yields: the identity of the palace it locked."""
+    if isinstance(target, PalaceIdentity):
+        return target
+    return capture_palace_identity(target, create=True)
 
 
 def test_managed_receipt_requirement_preserves_receipt_free_dry_runs():
@@ -1228,7 +1236,7 @@ def test_conversation_lock_precedes_read_so_newest_source_bytes_win(tmp_path, mo
 
     @contextmanager
     def no_palace_lock(_palace_path):
-        yield
+        yield _locked_identity(_palace_path)
 
     monkeypatch.setattr(convo_miner_module, "mine_lock", ordered_lock)
     monkeypatch.setattr(convo_miner_module, "mine_palace_lock", no_palace_lock)
@@ -1283,7 +1291,7 @@ def test_conversation_mine_uses_palace_wide_cross_process_lock(tmp_path, monkeyp
         assert path == str(tmp_path / "palace")
         held = True
         try:
-            yield
+            yield _locked_identity(path)
         finally:
             held = False
 
@@ -4599,7 +4607,7 @@ def test_managed_adapter_lock_covers_source_read_through_write(tmp_path, monkeyp
 
     @contextmanager
     def no_palace_lock(_palace_path):
-        yield
+        yield _locked_identity(_palace_path)
 
     monkeypatch.setattr(provenance_module, "mine_palace_lock", no_palace_lock)
     monkeypatch.setattr(provenance_module, "mine_lock", thread_lock)
@@ -4682,7 +4690,7 @@ def test_managed_adapter_palace_lock_serializes_cross_source_writes(tmp_path, mo
             lock_state["active"] += 1
             lock_state["maximum"] = max(lock_state["maximum"], lock_state["active"])
             try:
-                yield
+                yield _locked_identity(_palace_path)
             finally:
                 lock_state["active"] -= 1
 
