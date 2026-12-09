@@ -141,6 +141,12 @@ def test_both_failure_types_reach_stderr_and_the_fail_record_without_message_tex
 def test_the_raised_traceback_shows_both_failures(tmp_path, monkeypatch):
     _store, error, rollback = _purge_then_rollback_failure(tmp_path, monkeypatch)
 
+    # The chain itself, on every supported Python: wrapper -> rollback failure -> purge failure.
+    assert error.__cause__ is rollback
+    assert rollback.__cause__ is not None and rollback.__cause__ is not rollback
+    if sys.version_info < (3, 10):
+        pytest.skip("Python 3.9 traceback rendering omits this re-linked cause; the chain is asserted above")
+
     rendered = "".join(traceback.format_exception(type(error), error, error.__traceback__))
 
     assert str(rollback) in rendered
