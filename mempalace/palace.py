@@ -612,19 +612,23 @@ def exclusive_palace_writer(palace_path, *, operation: str):
     ``palace_path`` may be the :class:`PalaceIdentity` a collection was opened on; it is
     verified, not re-resolved, and a directory that moved is refused with
     ``PalaceIdentityError``.
+
+    The body receives the :class:`PalaceIdentity` the lock was taken on. A body that opens
+    the palace passes that identity on (``ChromaBackend.get_collection`` takes it) instead
+    of deriving a new one from the path, so a directory replaced after the lock is refused.
     """
     from .write_receipts import managed_write_scope
 
     stack = contextlib.ExitStack()
     try:
-        stack.enter_context(managed_write_scope(palace_path, lock_factory=mine_palace_lock))
+        scope = stack.enter_context(managed_write_scope(palace_path, lock_factory=mine_palace_lock))
     except MineAlreadyRunning as exc:
         raise PalaceWriteLocked(
             f"{operation} refused: another writer holds the palace write lock for "
             f"{getattr(palace_path, 'path', palace_path)}. Wait for it to finish and run {operation} again."
         ) from exc
     with stack:
-        yield
+        yield scope.identity
 
 
 #: Exit status for a command refused because another writer holds the palace lock

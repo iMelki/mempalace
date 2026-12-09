@@ -498,23 +498,40 @@ def _stat_without_inode_for(monkeypatch, directory):
     monkeypatch.setattr(os, "stat", stat)
 
 
-def test_a_write_without_an_inode_is_refused_but_reads_open(
+def test_a_directory_without_an_inode_is_refused_for_client_lookup_and_writes(
     backend, tmp_path, fake_chroma, monkeypatch
 ):
     palace = _fake_palace(tmp_path / "palace")
     _stat_without_inode_for(monkeypatch, palace)
 
-    collection = backend.get_collection(str(palace), "drawers")  # reads may proceed
-    assert collection._origin.identity.has_file_id is False
-    collection.upsert = MagicMock()
-
+    # Its identity key would be its path text, so no cached client is served for it.
     with pytest.raises(PalaceIdentityError, match="no stable file identity"):
-        _drawer(collection)
+        backend.get_collection(str(palace), "drawers")
     with pytest.raises(PalaceIdentityError, match="no stable file identity"):
         with mine_palace_lock(str(palace)):
             pytest.fail("a write lock was granted without a file identity")
 
-    collection.upsert.assert_not_called()
+    assert fake_chroma == [] and backend._clients == {}  # nothing was opened or cached
+
+
+def test_a_replaced_directory_without_an_inode_is_never_served_a_cached_client(
+    backend, tmp_path, fake_chroma, monkeypatch
+):
+    palace = _fake_palace(tmp_path / "palace")
+    _stat_without_inode_for(monkeypatch, palace)
+    with pytest.raises(PalaceIdentityError):
+        backend.get_collection(str(palace), "drawers")
+    os.rename(palace, tmp_path / "palace_replaced")  # replaced under the same path text ...
+    _fake_palace(palace)
+    _stat_without_inode_for(monkeypatch, palace)
+
+    with pytest.raises(PalaceIdentityError, match="no stable file identity"):  # ... still refused
+        backend.get_collection(str(palace), "drawers")
+    with pytest.raises(PalaceIdentityError, match="no stable file identity"):
+        backend.reopen_palace_view(str(palace))
+    with pytest.raises(PalaceIdentityError, match="no stable file identity"):
+        ChromaBackend.make_client(str(palace))
+    assert fake_chroma == [] and backend._clients == {}
 
 
 def test_a_write_refuses_when_the_inode_disappears_after_open(tmp_path, monkeypatch):

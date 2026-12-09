@@ -8,7 +8,6 @@
   and no second stat of the path after the lock is held.
 """
 
-import gc
 import os
 import threading
 import time
@@ -21,7 +20,8 @@ from chromadb.api.shared_system_client import SharedSystemClient
 from mempalace import write_receipts as _wr
 from mempalace.backends import chroma as chroma_module
 from mempalace.backends.chroma import ChromaBackend
-from mempalace.palace import mine_palace_lock
+import mempalace.palace as palace_module
+from mempalace.palace import exclusive_palace_writer, mine_palace_lock
 from mempalace.palace_identity import PalaceIdentity, PalaceIdentityError, capture_palace_identity
 
 
@@ -53,22 +53,21 @@ def test_a_stale_system_for_a_replaced_directory_is_evicted_before_the_new_open(
     old.add(documents=["old directory"], ids=["old-1"])
     path = _live_path(palace)
     stale = SharedSystemClient._identifier_to_system[path]
-    first.close()
-    del old
-    gc.collect()
-    assert path not in SharedSystemClient._identifier_to_system  # chromadb released it
-    # Windows refuses to rename a directory an open database holds: closed above first.
-    os.rename(palace, tmp_path / "palace_replaced")  # the old directory goes away ...
-    # A system that outlived its handles (a leaked reference): still reachable by path.
-    SharedSystemClient._identifier_to_system[path] = stale
+    # The system outlived its handles (a leaked reference) and was recorded for another
+    # directory, so the path now names a directory it was not opened for.
+    SharedSystemClient._identifier_to_refcount.pop(path)
+    chroma_module._PATH_BOUND_KEYS[path] = (("replaced", 0), stale)
+    first._clients.clear()
+    first._freshness.clear()
+    first._key_paths.clear()
+    first._handles.clear()  # the raw client is deliberately leaked; nothing closes it later
 
-    second = backends()
-    new = second.get_collection(str(palace), "drawers", create=True)  # ... another takes its path
+    new = backends().get_collection(str(palace), "drawers", create=True)
 
     assert SharedSystemClient._identifier_to_system[path] is not stale  # a fresh system
-    assert new.count() == 0  # the new directory's own (empty) database, not the old one's
-    new.add(documents=["new directory"], ids=["new-1"])
-    assert new.count() == 1
+    assert new.count() == 1  # the same files, read through the new system
+    new.add(documents=["new"], ids=["new-1"])
+    assert new.count() == 2
 
 
 def test_a_live_system_for_another_directory_refuses_while_its_handles_are_open(backends, tmp_path):
@@ -225,11 +224,9 @@ def test_an_unrecorded_live_system_without_handles_is_evicted_and_verified_gone(
     palace = tmp_path / "palace"
     palace.mkdir()
     path = _live_path(palace)
-    direct = chromadb.PersistentClient(path=path)
+    chromadb.PersistentClient(path=path)  # raw client, never recorded; deliberately leaked
     stale = SharedSystemClient._identifier_to_system[path]
-    direct.close()
-    assert path not in SharedSystemClient._identifier_to_system
-    SharedSystemClient._identifier_to_system[path] = stale  # outlived its handles, no record
+    SharedSystemClient._identifier_to_refcount.pop(path)  # no handle is counted any more
 
     new = backends().get_collection(str(palace), "drawers", create=True)
 
@@ -365,3 +362,215 @@ def test_a_client_from_make_client_is_recorded_and_shared_by_the_backend(backend
         assert shared.count() == 0
     finally:
         client.close()
+
+
+# ── Round 3: offline writers open the identity they locked ────────────────────
+
+
+def test_an_offline_writer_receives_the_identity_it_locked(tmp_path):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    with exclusive_palace_writer(str(palace), operation="test") as locked:
+        assert isinstance(locked, PalaceIdentity)
+        assert locked.key == capture_palace_identity(str(palace)).key
+        with exclusive_palace_writer(str(palace), operation="nested") as again:
+            assert again.key == locked.key  # a nested use reuses the held scope's identity
+
+
+def test_a_directory_replaced_between_the_writer_lock_and_the_open_is_refused(tmp_path):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    with exclusive_palace_writer(str(palace), operation="test") as locked:
+        os.rename(palace, tmp_path / "palace_replaced")
+        palace.mkdir()  # another directory now has the locked directory's path
+        with pytest.raises(PalaceIdentityError, match="no longer the directory"):
+            ChromaBackend().get_collection(locked, "drawers", create=True)
+    assert not (palace / "chroma.sqlite3").exists()  # nothing was opened or repaired there
+
+
+def _swapping_writer(palace, tmp_path, monkeypatch):
+    """Make exclusive_palace_writer replace the palace directory right after the lock."""
+    real = palace_module.exclusive_palace_writer
+
+    @contextmanager
+    def swapping(path, *, operation):
+        with real(path, operation=operation) as locked:
+            os.rename(palace, tmp_path / "palace_replaced")
+            palace.mkdir()
+            (palace / "chroma.sqlite3").write_bytes(b"db")  # looks like a palace
+            yield locked
+
+    monkeypatch.setattr(palace_module, "exclusive_palace_writer", swapping)
+
+
+def test_compress_refuses_a_directory_replaced_after_the_lock(tmp_path, monkeypatch):
+    import argparse
+
+    from mempalace.cli import cmd_compress
+
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    (palace / "chroma.sqlite3").write_bytes(b"db")
+    _swapping_writer(palace, tmp_path, monkeypatch)
+    args = argparse.Namespace(palace=str(palace), wing=None, dry_run=True, config=None)
+
+    with pytest.raises(PalaceIdentityError, match="no longer the directory"):
+        cmd_compress(args)
+
+
+def test_repair_refuses_a_directory_replaced_after_the_lock(tmp_path, monkeypatch):
+    import argparse
+
+    from mempalace.cli import cmd_repair
+
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    (palace / "chroma.sqlite3").write_bytes(b"db")
+    _swapping_writer(palace, tmp_path, monkeypatch)
+    args = argparse.Namespace(palace=str(palace), yes=True)
+
+    with pytest.raises(PalaceIdentityError, match="no longer the directory"):
+        cmd_repair(args)
+
+
+# ── Round 3b: teardown, same-backend serialization, re-verify before the pre-open pass ──
+
+
+@pytest.fixture(autouse=True)
+def _no_poisoned_paths():
+    yield
+    chroma_module._POISONED_PATHS.clear()
+
+
+def test_a_failed_teardown_keeps_the_entries_and_refuses_now_and_later(
+    backends, tmp_path, monkeypatch
+):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    path = _live_path(palace)
+    chromadb.PersistentClient(path=path)  # raw client, never recorded; deliberately leaked
+    stale = SharedSystemClient._identifier_to_system[path]
+    SharedSystemClient._identifier_to_refcount.pop(path)
+
+    def failing_stop():
+        raise RuntimeError("teardown failed")
+
+    monkeypatch.setattr(stale, "stop", failing_stop)
+    built = []
+    real = chromadb.PersistentClient
+    monkeypatch.setattr(chromadb, "PersistentClient", lambda **kw: built.append(kw) or real(**kw))
+
+    for _attempt in range(2):  # the refusal is sticky: a later attempt is refused too
+        with pytest.raises(PalaceIdentityError, match="could not be stopped|stays refused"):
+            backends().get_collection(str(palace), "drawers", create=True)
+
+    assert SharedSystemClient._identifier_to_system[path] is stale  # entries kept
+    assert built == []  # nothing was constructed beside the old system
+
+
+def test_two_callers_of_one_backend_build_once_and_share_the_client(
+    backends, tmp_path, monkeypatch
+):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    backend = backends()
+    real = chromadb.PersistentClient
+    built = []
+
+    def slow_persistent_client(*args, **kwargs):
+        built.append(1)
+        time.sleep(0.3)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(chromadb, "PersistentClient", slow_persistent_client)
+    barrier = threading.Barrier(2)
+    clients, errors = [], []
+
+    def opener():
+        barrier.wait()
+        try:
+            clients.append(backend._client(str(palace)))
+        except Exception as exc:  # collected and asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=opener) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+
+    assert not errors
+    assert len(built) == 1  # the second caller reused the first's client
+    assert clients[0] is clients[1]
+
+
+def test_an_error_before_construction_releases_the_superseded_client(
+    backends, tmp_path, monkeypatch
+):
+    palace = tmp_path / "palace"
+    backend = backends()
+    backend.get_collection(str(palace), "drawers", create=True).add(
+        documents=["old"], ids=["old-1"]
+    )
+    path = _live_path(palace)
+    db = os.path.join(path, "chroma.sqlite3")
+    stat = os.stat(db)
+    os.utime(db, (stat.st_atime, stat.st_mtime + 5))  # the cached client is now superseded
+
+    def failing_prepare(_path):
+        raise RuntimeError("pre-open pass failed")
+
+    monkeypatch.setattr(ChromaBackend, "_prepare_palace_for_open", staticmethod(failing_prepare))
+
+    with pytest.raises(RuntimeError, match="pre-open pass failed"):
+        backend.get_collection(str(palace), "drawers", create=True)
+
+    assert path not in SharedSystemClient._identifier_to_system  # the superseded one was closed
+    assert backend._clients == {} and backend._key_paths == {}
+
+
+def test_the_identity_is_verified_inside_the_mutex_before_the_pre_open_pass(
+    backends, tmp_path, monkeypatch
+):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    identity = capture_palace_identity(str(palace))
+    real_lock = chroma_module._path_bound_lock
+    prepared = []
+
+    class ReplacingLock:
+        """Replaces the directory while the caller waits for the mutex."""
+
+        def __init__(self, path):
+            self.inner = real_lock(path)
+
+        def __enter__(self):
+            self.inner.acquire()
+            os.rename(palace, tmp_path / "palace_replaced")
+            palace.mkdir()
+            return self
+
+        def __exit__(self, *exc):
+            self.inner.release()
+
+    monkeypatch.setattr(chroma_module, "_path_bound_lock", ReplacingLock)
+    monkeypatch.setattr(
+        ChromaBackend, "_prepare_palace_for_open", staticmethod(lambda p: prepared.append(p))
+    )
+
+    with pytest.raises(PalaceIdentityError, match="no longer the directory"):
+        backends()._client(identity)
+
+    assert prepared == []  # the pre-open pass never touched the replacement directory
+
+
+def test_the_mutation_boundary_reverifies_a_passed_identity_against_the_directory(tmp_path):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    identity = capture_palace_identity(str(palace))
+    with _wr.managed_write_scope(identity, lock_factory=mine_palace_lock):
+        assert _wr._require_managed_write_scope(identity) is not None
+        os.rename(palace, tmp_path / "palace_replaced")
+        palace.mkdir()  # same path text, another directory
+        with pytest.raises(PalaceIdentityError, match="no longer the directory"):
+            _wr._require_managed_write_scope(identity)

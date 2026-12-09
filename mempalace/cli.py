@@ -1033,16 +1033,20 @@ def cmd_repair(args):
     # taken before the first open. The handle and the count the rebuild uses are read under it.
     from .palace import exclusive_palace_writer
 
-    with exclusive_palace_writer(palace_path, operation="repair"):
+    with exclusive_palace_writer(palace_path, operation="repair") as locked:
         from .backends.chroma import ChromaBackend
+        from .palace_identity import PalaceIdentityError
 
         backend = ChromaBackend()
 
-        # Try to read existing drawers
+        # Open with the identity the lock was taken on, never one derived from the path
+        # again: a directory replaced after the lock is refused before any open-side repair.
         try:
-            col = backend.get_collection(palace_path, "mempalace_drawers")
+            col = backend.get_collection(locked, "mempalace_drawers")
             total = col.count()
             print(f"  Drawers found: {total}")
+        except PalaceIdentityError:
+            raise
         except Exception as e:
             print(f"  Error reading palace: {e}")
             print("  Cannot recover — palace may need to be re-mined from source files.")
@@ -1057,10 +1061,10 @@ def cmd_repair(args):
         ):
             return
 
-        _rebuild_palace_from_extraction(args, backend, col, total, palace_path)
+        _rebuild_palace_from_extraction(args, backend, col, total, locked)
 
 
-def _rebuild_palace_from_extraction(args, backend, col, total, palace_path):
+def _rebuild_palace_from_extraction(args, backend, col, total, palace):
     """Extract every drawer, back the palace up, and rebuild the collection.
 
     The caller holds the exclusive palace write lock and read ``col`` and ``total``
@@ -1069,7 +1073,13 @@ def _rebuild_palace_from_extraction(args, backend, col, total, palace_path):
     """
     import shutil
     from .migrate import contains_palace_database
+    from .palace_identity import PalaceIdentity
     from .repair import TruncationDetected, check_extraction_safety
+
+    # ``palace`` is the identity the lock was taken on; every open and every file operation
+    # below uses it and re-verifies it before something destructive.
+    identity = palace if isinstance(palace, PalaceIdentity) else None
+    palace_path = identity.path if identity is not None else palace
 
     # Extract all drawers in batches
     print("\n  Extracting drawers...")
@@ -1106,6 +1116,8 @@ def _rebuild_palace_from_extraction(args, backend, col, total, palace_path):
         return
 
     # Backup and rebuild
+    if identity is not None:
+        identity.verify(for_write=True)  # the locked directory, not a replacement
     palace_path = os.path.normpath(palace_path)
     backup_path = palace_path + ".backup"
     if os.path.exists(backup_path):
@@ -1120,8 +1132,9 @@ def _rebuild_palace_from_extraction(args, backend, col, total, palace_path):
     shutil.copytree(palace_path, backup_path)
 
     print("  Rebuilding collection...")
-    backend.delete_collection(palace_path, "mempalace_drawers")
-    new_col = backend.create_collection(palace_path, "mempalace_drawers")
+    target = identity if identity is not None else palace_path
+    backend.delete_collection(target, "mempalace_drawers")
+    new_col = backend.create_collection(target, "mempalace_drawers")
 
     filed = 0
     for i in range(0, len(all_ids), batch_size):
@@ -1179,11 +1192,11 @@ def cmd_compress(args):
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
     # Opening the palace can repair SQLite or quarantine index files, even for a dry run,
     # so the write lock comes before the first open in both modes.
-    with exclusive_palace_writer(palace_path, operation="compress"):
-        return _compress_drawers(args, palace_path)
+    with exclusive_palace_writer(palace_path, operation="compress") as locked:
+        return _compress_drawers(args, palace_path, locked)
 
 
-def _compress_drawers(args, palace_path):
+def _compress_drawers(args, palace_path, locked=None):
     from .backends.chroma import ChromaBackend
     from .dialect import Dialect
 
@@ -1202,9 +1215,15 @@ def _compress_drawers(args, palace_path):
         dialect = Dialect()
 
     # Connect to palace
+    from .palace_identity import PalaceIdentityError
+
     backend = ChromaBackend()
     try:
-        col = backend.get_collection(palace_path, "mempalace_drawers")
+        # The identity the lock was taken on; never derived from the path again.
+        target = locked if locked is not None else palace_path
+        col = backend.get_collection(target, "mempalace_drawers")
+    except PalaceIdentityError:
+        raise
     except Exception:
         print(f"\n  No palace found at {palace_path}")
         print("  Run: mempalace init <dir> then mempalace mine <dir>")

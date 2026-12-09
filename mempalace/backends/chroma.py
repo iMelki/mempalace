@@ -1104,6 +1104,8 @@ class ChromaCollection(BaseCollection):
 _PATH_BOUND_KEYS: dict[str, tuple] = {}
 _PATH_BOUND_GUARD = threading.Lock()
 _PATH_BOUND_LOCKS: dict[str, Any] = {}
+# Paths whose stale system could not be proven torn down: refused until the process restarts.
+_POISONED_PATHS: dict[str, str] = {}
 
 
 def _path_bound_lock(palace_path: str):
@@ -1122,6 +1124,22 @@ def _record_path_bound_system(palace_path: str, identity: PalaceIdentity) -> Non
     system = SharedSystemClient._identifier_to_system.get(palace_path)
     if system is not None:
         _PATH_BOUND_KEYS[palace_path] = (identity.key, system)
+
+
+def _require_file_id_to_open(identity: PalaceIdentity) -> None:
+    """Fail closed: a directory with no inode cannot be told from a replacement.
+
+    The identity key of such a directory is its path text, so a cached client, a handle
+    registry entry or a reopen keyed on it would serve whatever directory now has that
+    path. Neither a client lookup nor a reopen is served for it; there is no read-only
+    fallback to reach from a write path.
+    """
+    if not identity.has_file_id:
+        raise PalaceIdentityError(
+            f"palace identity refused: {identity.path} has no stable file identity "
+            "(st_ino is 0), so a cached client or a reopen could serve a different "
+            "directory than the one named; this filesystem cannot be opened."
+        )
 
 
 def _drop_dead_path_record(palace_path: str) -> None:
@@ -1146,6 +1164,12 @@ def _release_path_bound_system(palace_path: str, identity: PalaceIdentity) -> No
     """
     from chromadb.api.shared_system_client import SharedSystemClient
 
+    poisoned = _POISONED_PATHS.get(palace_path)
+    if poisoned is not None:
+        raise PalaceIdentityError(
+            f"palace identity refused: an earlier ChromaDB system for {palace_path} could not "
+            f"be torn down ({poisoned}); this path stays refused until the process restarts."
+        )
     live = SharedSystemClient._identifier_to_system.get(palace_path)
     if live is None:
         _PATH_BOUND_KEYS.pop(palace_path, None)
@@ -1158,15 +1182,25 @@ def _release_path_bound_system(palace_path: str, identity: PalaceIdentity) -> No
         raise PalaceIdentityError(
             f"palace identity refused: {palace_path} is held open by a ChromaDB system "
             f"that was not opened for this directory ({references} handle(s) still open); "
-            "close the old handles before opening it."
+            "close the old handles (or open a raw client through ChromaBackend.make_client) "
+            "before opening it."
         )
-    SharedSystemClient._identifier_to_system.pop(palace_path, None)
-    SharedSystemClient._identifier_to_refcount.pop(palace_path, None)
+    # Tear the system down FIRST and keep its registry entries until teardown is confirmed:
+    # an entry that is gone proves nothing about the system. If stop() fails, the system may
+    # still hold the directory, so nothing is constructed here now or on a later attempt.
     try:
         live.stop()
-    except Exception:
-        logger.debug("stopping an evicted ChromaDB system failed", exc_info=True)
+    except Exception as exc:
+        _POISONED_PATHS[palace_path] = type(exc).__name__
+        raise PalaceIdentityError(
+            f"palace identity refused: the stale ChromaDB system for {palace_path} could not "
+            f"be stopped ({type(exc).__name__}); no new client is built for this path."
+        ) from exc
+    if SharedSystemClient._identifier_to_system.get(palace_path) is live:
+        SharedSystemClient._identifier_to_system.pop(palace_path, None)
+        SharedSystemClient._identifier_to_refcount.pop(palace_path, None)
     if palace_path in SharedSystemClient._identifier_to_system:
+        _POISONED_PATHS[palace_path] = "still registered after stop"
         raise PalaceIdentityError(
             f"palace identity refused: the stale ChromaDB system for {palace_path} "
             "could not be evicted."
@@ -1186,6 +1220,13 @@ class ChromaBackend(BaseBackend):
       (merged via #757) ensuring a palace rebuild on disk is detected on the
       next :meth:`get_collection` call.
     """
+
+    # Raw ``chromadb.PersistentClient`` objects: ChromaDB shares one system per persist
+    # directory, found by path text. A raw client opened outside this backend is a FOREIGN
+    # system the backend cannot attribute to a directory, so opening that directory through
+    # the backend is refused while the raw client is open. Callers use
+    # :meth:`make_client` (it records the client for its directory) or close their raw
+    # client before opening through the backend.
 
     name = "chroma"
     capabilities = frozenset(
@@ -1312,68 +1353,82 @@ class ChromaBackend(BaseBackend):
             identity = palace.verify()  # refuse rather than open a directory that moved
         else:
             identity = capture_palace_identity(palace, create=True)
+        _require_file_id_to_open(identity)
         palace_path, key = identity.path, identity.key
-        cached = self._clients.get(key)
-        cached_inode, cached_mtime = self._freshness.get(key, (0, 0.0))
-        current_inode, current_mtime = self._db_stat(palace_path)
+        # Cache selection, removal of a superseded client, the check, the eviction, the
+        # construction, the verification and the record are ONE step per palace path: two
+        # callers of one backend cannot both miss and build, and no other open of this path
+        # interleaves with it.
+        with _path_bound_lock(palace_path):
+            # Re-verify inside the mutex, BEFORE the pre-open pass: the pass can repair SQLite
+            # or quarantine index files, and the identity checked above may have gone stale
+            # while this caller waited for the mutex.
+            identity.verify()
+            cached = self._clients.get(key)
+            cached_inode, cached_mtime = self._freshness.get(key, (0, 0.0))
+            current_inode, current_mtime = self._db_stat(palace_path)
 
-        db_path = os.path.join(palace_path, "chroma.sqlite3")
-        # DB was present when cache was built but is now missing → invalidate.
-        if cached is not None and not os.path.isfile(db_path):
-            self._clients.pop(key, None)
-            self._freshness.pop(key, None)
-            self._key_paths.pop(key, None)
-            cached = None
-            cached_inode, cached_mtime = 0, 0.0
+            superseded = None
+            db_path = os.path.join(palace_path, "chroma.sqlite3")
+            # DB was present when cache was built but is now missing → invalidate.
+            if cached is not None and not os.path.isfile(db_path):
+                superseded = self._clients.pop(key, None)
+                self._freshness.pop(key, None)
+                self._key_paths.pop(key, None)
+                cached = None
+                cached_inode, cached_mtime = 0, 0.0
 
-        inode_changed = current_inode != 0 and cached_inode != 0 and current_inode != cached_inode
-        # Transition from no-stat (0.0) to a real stat counts as a change so we
-        # pick up a DB that was created after the cache was built.
-        mtime_appeared = cached_mtime == 0.0 and current_mtime != 0.0
-        mtime_changed = (
-            current_mtime != 0.0
-            and cached_mtime != 0.0
-            and abs(current_mtime - cached_mtime) > 0.01
-        )
+            inode_changed = (
+                current_inode != 0 and cached_inode != 0 and current_inode != cached_inode
+            )
+            # Transition from no-stat (0.0) to a real stat counts as a change so we
+            # pick up a DB that was created after the cache was built.
+            mtime_appeared = cached_mtime == 0.0 and current_mtime != 0.0
+            mtime_changed = (
+                current_mtime != 0.0
+                and cached_mtime != 0.0
+                and abs(current_mtime - cached_mtime) > 0.01
+            )
 
-        superseded = None
-        if cached is not None and (inode_changed or mtime_changed or mtime_appeared):
-            superseded = self._clients.pop(key, None)
-            self._freshness.pop(key, None)
-            cached = None
+            if cached is not None and (inode_changed or mtime_changed or mtime_appeared):
+                superseded = self._clients.pop(key, None)
+                self._freshness.pop(key, None)
+                cached = None
 
-        if cached is None:
-            # One step per palace path: no other open of this path interleaves between the
-            # check, the eviction, the construction, the verification and the record.
-            with _path_bound_lock(palace_path):
-                _release_path_bound_system(palace_path, identity)
-                ChromaBackend._prepare_palace_for_open(palace_path)
-                opened = chromadb.PersistentClient(path=palace_path)
+            if cached is None:
                 try:
-                    identity.verify()  # the directory must still be the one just opened
-                except PalaceIdentityError:
-                    # Nothing leaks and nothing is recorded: give back both references.
-                    self._close_client(opened)
+                    _release_path_bound_system(palace_path, identity)
+                    ChromaBackend._prepare_palace_for_open(palace_path)
+                    opened = chromadb.PersistentClient(path=palace_path)
+                    try:
+                        identity.verify()  # the directory must still be the one just opened
+                    except BaseException:
+                        self._release_superseded_client(opened)
+                        raise
+                    self._clients[key] = opened
+                    self._key_paths[key] = palace_path
+                    _record_path_bound_system(palace_path, identity)
+                except BaseException:
+                    # Any failure before the replacement is installed gives back the client
+                    # it would have replaced, clears the key-path entry and leaves no record
+                    # for a system that is gone. Nothing leaks.
                     self._release_superseded_client(superseded)
                     self._key_paths.pop(key, None)
                     _drop_dead_path_record(palace_path)
                     raise
                 cached = opened
-                self._clients[key] = cached
-                self._key_paths[key] = palace_path
-                _record_path_bound_system(palace_path, identity)
-            # Re-stat after the client constructor runs: chromadb creates
-            # chroma.sqlite3 lazily, so the stat captured before the call
-            # may still be (0, 0.0) on first open.
-            self._freshness[key] = self._db_stat(palace_path)
+                # Re-stat after the client constructor runs: chromadb creates
+                # chroma.sqlite3 lazily, so the stat captured before the call
+                # may still be (0, 0.0) on first open.
+                self._freshness[key] = self._db_stat(palace_path)
 
-        # Give the superseded client's ChromaDB reference back, but only AFTER
-        # the replacement has taken its own. Closing first would drop the
-        # folder's reference count to zero, and ChromaDB would tear the shared
-        # system down under any collection object a caller is still holding —
-        # observed directly as
-        # "'RustBindingsAPI' object has no attribute 'bindings'".
-        self._release_superseded_client(superseded)
+            # Give the superseded client's ChromaDB reference back, but only AFTER
+            # the replacement has taken its own. Closing first would drop the
+            # folder's reference count to zero, and ChromaDB would tear the shared
+            # system down under any collection object a caller is still holding —
+            # observed directly as
+            # "'RustBindingsAPI' object has no attribute 'bindings'".
+            self._release_superseded_client(superseded)
         return cached
 
     @staticmethod
@@ -1454,6 +1509,7 @@ class ChromaBackend(BaseBackend):
         vs. runtime thrash on steady-write daemons).
         """
         identity = capture_palace_identity(palace_path, create=True)
+        _require_file_id_to_open(identity)
         palace_path = identity.path
         # Same single step as ``_client``: a client built here is recorded for its directory,
         # so the backend can tell it from a foreign system and shares it.
@@ -1501,10 +1557,16 @@ class ChromaBackend(BaseBackend):
         # Resolve once, here, into one verified identity. The client lookup, the handle
         # registry, the origin and (through the origin) a reopen and the write lock all
         # carry this identity, so a chdir or a retargeted symlink cannot move any of them.
-        try:
-            identity = capture_palace_identity(requested_path, create=create)
-        except (FileNotFoundError, NotADirectoryError) as exc:
-            raise PalaceNotFoundError(exc.filename or os.fspath(requested_path)) from exc
+        # A caller that already holds an identity (an offline writer under its lock) passes
+        # it: it is verified here, never derived again from a path.
+        if isinstance(requested_path, PalaceIdentity):
+            identity = requested_path.verify()  # refuses a directory that was replaced
+            requested_path = identity.path
+        else:
+            try:
+                identity = capture_palace_identity(requested_path, create=create)
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                raise PalaceNotFoundError(exc.filename or os.fspath(requested_path)) from exc
         palace_path = identity.path
 
         if create:
@@ -1584,6 +1646,7 @@ class ChromaBackend(BaseBackend):
                 identity = capture_palace_identity(palace)
             except OSError:
                 return False  # no such palace directory: nothing cached to reopen
+        _require_file_id_to_open(identity)
         if identity.key not in self._clients:
             return False
         self._drop_client(identity.key)

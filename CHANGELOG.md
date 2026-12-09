@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — Palace identity v2 (lock key format changed: rollout note)
+
+- `mine_palace_lock` yields the `PalaceIdentity` it locked; `managed_write_scope` and
+  the offline writers (repair, compress) bind and open exactly that identity.
+- ChromaDB's path-keyed system is checked against the directory identity it was opened
+  for; a foreign or replaced system is refused or evicted and verified before a client
+  is built.
+- A directory with no inode (some FAT mounts) is refused for client lookup, reopen and
+  writes instead of being keyed on its path text.
+- **Rollout:** the palace lock sentinel is now named from the directory's file identity
+  `(st_dev, st_ino)`, not from path text. An old-format writer and a new-format writer do
+  NOT contend on the same sentinel. Do not run old and new writers at the same time
+  during rollout: stop every old writer (miner, MCP server, hooks, offline tools) first.
+- A raw `chromadb.PersistentClient` opened outside the backend is a foreign system:
+  opening the same directory through `ChromaBackend` is refused while it is open. Use
+  `ChromaBackend.make_client` or close the raw client first.
+
 ## 2026-10-13 — Count fact-checker edit distance instead of wall-clock time
 
 - Replace the 0.2-second bound on zero-mention entity confusion with a call count.

@@ -189,6 +189,7 @@ def managed_write_scope(
             palace_path=resolved,
             nonce=object(),
             file_id=locked.file_id,
+            identity=locked,
         )
         token = _MANAGED_WRITE_SCOPE.set(state)
         try:
@@ -223,6 +224,10 @@ def _same_palace(
 def _require_managed_write_scope(
     palace_path: Union[str, os.PathLike, PalaceIdentity],
 ) -> _ManagedWriteScope:
+    if isinstance(palace_path, PalaceIdentity):
+        # The mutation boundary: the identity is checked against the directory NOW, not just
+        # compared by id with the scope's.
+        palace_path.verify(for_write=True)
     identity = _identity_of(palace_path)
     resolved = (
         Path(identity.path) if identity is not None else Path(palace_path).expanduser().resolve()
@@ -403,6 +408,7 @@ class _ManagedWriteScope:
     palace_path: Path
     nonce: object
     file_id: Optional[tuple] = None  # (st_dev, st_ino) of the locked directory
+    identity: Optional[PalaceIdentity] = None  # the identity the lock yielded, as locked
 
 
 @dataclass(frozen=True)
