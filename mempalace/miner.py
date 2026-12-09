@@ -1119,6 +1119,18 @@ class _ReceiptedCollectionWriter:
         )
 
 
+def _exception_label(exc: BaseException, limit: int = 500) -> str:
+    """One line naming an exception's type and message, bounded for logs and stderr."""
+    text = " ".join(str(exc).split())
+    if len(text) > limit:
+        text = text[:limit] + "..."
+    return f"{type(exc).__module__}.{type(exc).__qualname__}: {text}"
+
+
+def _exception_type_name(exc: BaseException) -> str:
+    return f"{type(exc).__module__}.{type(exc).__qualname__}"
+
+
 def _rollback_file_mutations(
     receipt: SourceWriteReceiptSession,
     mutated: list[tuple[str, object, object]],
@@ -1154,7 +1166,41 @@ def _rollback_file_mutations(
         except Exception as exc:
             failures.append(exc)
     if failures:
-        raise ReceiptError("managed source rollback failed") from failures[0]
+        error = ReceiptError(
+            f"managed source rollback failed: {_exception_label(failures[0])}"
+            + (f" (+{len(failures) - 1} more)" if len(failures) > 1 else "")
+        )
+        error.rollback_failures = tuple(failures)
+        raise error from failures[0]
+
+
+def _report_failed_rollback(
+    receipt: SourceWriteReceiptSession,
+    rollback_exc: ReceiptError,
+    purge_exc: BaseException,
+    *,
+    stage: str,
+) -> None:
+    """Keep the original failure visible when a rollback also fails.
+
+    The message text goes to stderr and the exception notes only. The FAIL record
+    carries exception types, never message text.
+    """
+    print(
+        f"mempalace: managed source write failed at stage {stage}: {_exception_label(purge_exc)}",
+        file=sys.stderr,
+        flush=True,
+    )
+    failures = getattr(rollback_exc, "rollback_failures", ()) or ()
+    rollback_types = [_exception_type_name(failure) for failure in failures[:1]]
+    add_note = getattr(rollback_exc, "add_note", None)
+    if add_note is not None:
+        add_note(f"original failure at stage {stage}: {_exception_label(purge_exc)}")
+    receipt.fail(
+        rollback_exc,
+        stage="rollback-existing",
+        cause_types=[_exception_type_name(purge_exc), *rollback_types],
+    )
 
 
 def _persist_file_chunks(
@@ -1378,7 +1424,7 @@ def _persist_file_chunks(
                             incomplete_purge=incomplete_purge,
                         )
                     except ReceiptError as rollback_exc:
-                        receipt.fail(rollback_exc, stage="rollback-existing")
+                        _report_failed_rollback(receipt, rollback_exc, exc, stage=stage)
                         raise rollback_exc from exc
                 if isinstance(exc, Exception):
                     receipt.fail(exc, stage=stage)
@@ -1506,7 +1552,7 @@ def _complete_zero_output(
                             incomplete_purge=incomplete_purge,
                         )
                     except ReceiptError as rollback_exc:
-                        receipt.fail(rollback_exc, stage="rollback-existing")
+                        _report_failed_rollback(receipt, rollback_exc, exc, stage=stage)
                         raise rollback_exc from exc
                 if isinstance(exc, Exception):
                     receipt.fail(exc, stage=stage)
