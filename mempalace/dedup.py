@@ -70,6 +70,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
 from .backends.chroma import ChromaBackend
+from .palace import exit_75_when_write_locked, writes_under_palace_lock
 
 
 COLLECTION_NAME = "mempalace_drawers"
@@ -953,6 +954,7 @@ def print_same_filename_plan(
     print("        PERMANENTLY out of scope (operator decision, iMelki/mempalace#19).")
 
 
+@writes_under_palace_lock("dedup --same-filename", lambda: _get_palace_path())
 def apply_same_filename_dedup(
     palace_path=None,
     dry_run=True,
@@ -1206,6 +1208,7 @@ def show_stats(
     return metrics
 
 
+@writes_under_palace_lock("dedup", lambda: _get_palace_path())
 def dedup_palace(
     palace_path=None,
     threshold=DEFAULT_THRESHOLD,
@@ -1453,37 +1456,38 @@ if __name__ == "__main__":
             "--same-filename-cleanup cannot be combined with --apply (use --apply-same-filename)"
         )
 
-    if args.same_filename_cleanup:
-        apply_same_filename_dedup(
-            palace_path=path,
-            dry_run=not args.apply_same_filename,
-            wing=args.wing,
-            source_pattern=args.source,
-            backup_dir=backup_dir,
-            backup_max_age_days=args.backup_max_age_days,
-            progress=args.progress,
-            max_sets=args.max_sets,
-        )
-    elif args.stats:
-        show_stats(
-            palace_path=path,
-            wing=args.wing,
-            source_pattern=args.source,
-            exact_duplicates=args.exact_duplicates,
-            cross_source_duplicates=args.cross_source_duplicates,
-            progress=args.progress,
-            max_sets=args.max_sets,
-        )
-    else:
-        # Safety default (2026-07-05 incident, iMelki/mempalace#19): a bare
-        # invocation used to run LIVE deletions; 42,606 drawers were deleted
-        # with no fresh backup. Deletion is irreversible, so it now requires
-        # an explicit --apply.
-        dedup_palace(
-            palace_path=path,
-            threshold=args.threshold,
-            dry_run=not args.apply,
-            source_pattern=args.source,
-            wing=args.wing,
-            progress=args.progress,
-        )
+    with exit_75_when_write_locked():
+        if args.same_filename_cleanup:
+            apply_same_filename_dedup(
+                palace_path=path,
+                dry_run=not args.apply_same_filename,
+                wing=args.wing,
+                source_pattern=args.source,
+                backup_dir=backup_dir,
+                backup_max_age_days=args.backup_max_age_days,
+                progress=args.progress,
+                max_sets=args.max_sets,
+            )
+        elif args.stats:
+            show_stats(
+                palace_path=path,
+                wing=args.wing,
+                source_pattern=args.source,
+                exact_duplicates=args.exact_duplicates,
+                cross_source_duplicates=args.cross_source_duplicates,
+                progress=args.progress,
+                max_sets=args.max_sets,
+            )
+        else:
+            # Safety default (2026-07-05 incident, iMelki/mempalace#19): a bare
+            # invocation used to run LIVE deletions; 42,606 drawers were deleted
+            # with no fresh backup. Deletion is irreversible, so it now requires
+            # an explicit --apply.
+            dedup_palace(
+                palace_path=path,
+                threshold=args.threshold,
+                dry_run=not args.apply,
+                source_pattern=args.source,
+                wing=args.wing,
+                progress=args.progress,
+            )

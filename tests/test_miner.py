@@ -591,17 +591,14 @@ def test_file_already_mined_returns_false_for_stale_normalize_version(test_embed
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def test_add_drawer_stamps_normalize_version(tmp_path, test_embedding_function):
+def test_add_drawer_stamps_normalize_version(tmp_path):
     """Fresh drawers carry the current schema version so future upgrades work."""
     from mempalace.miner import add_drawer
+    from mempalace.palace import get_collection
 
     palace_path = tmp_path / "palace"
     palace_path.mkdir()
-    client = chromadb.PersistentClient(path=str(palace_path))
-    col = client.get_or_create_collection(
-        "mempalace_drawers",
-        embedding_function=test_embedding_function,
-    )
+    col = get_collection(str(palace_path))
     try:
         added = add_drawer(
             collection=col,
@@ -617,7 +614,7 @@ def test_add_drawer_stamps_normalize_version(tmp_path, test_embedding_function):
         meta = stored["metadatas"][0]
         assert meta["normalize_version"] == NORMALIZE_VERSION
     finally:
-        del col, client
+        del col
 
 
 def test_mine_creates_topic_tunnels_for_shared_topics(tmp_path, monkeypatch):

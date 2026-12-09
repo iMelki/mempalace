@@ -968,9 +968,7 @@ def cmd_warm(args):
 
 def cmd_repair(args):
     """Rebuild palace vector index from SQLite metadata."""
-    import shutil
     from .migrate import confirm_destructive_action, contains_palace_database
-    from .repair import TruncationDetected, check_extraction_safety
 
     palace_path = os.path.abspath(
         os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
@@ -1031,28 +1029,47 @@ def cmd_repair(args):
     print(f"{'=' * 55}\n")
     print(f"  Palace: {palace_path}")
 
-    from .backends.chroma import ChromaBackend
+    # Opening the palace can repair SQLite or quarantine index files, so the write lock is
+    # taken before the first open. The handle and the count the rebuild uses are read under it.
+    from .palace import exclusive_palace_writer
 
-    backend = ChromaBackend()
+    with exclusive_palace_writer(palace_path, operation="repair"):
+        from .backends.chroma import ChromaBackend
 
-    # Try to read existing drawers
-    try:
-        col = backend.get_collection(palace_path, "mempalace_drawers")
-        total = col.count()
-        print(f"  Drawers found: {total}")
-    except Exception as e:
-        print(f"  Error reading palace: {e}")
-        print("  Cannot recover — palace may need to be re-mined from source files.")
-        return
+        backend = ChromaBackend()
 
-    if total == 0:
-        print("  Nothing to repair.")
-        return
+        # Try to read existing drawers
+        try:
+            col = backend.get_collection(palace_path, "mempalace_drawers")
+            total = col.count()
+            print(f"  Drawers found: {total}")
+        except Exception as e:
+            print(f"  Error reading palace: {e}")
+            print("  Cannot recover — palace may need to be re-mined from source files.")
+            return
 
-    if not confirm_destructive_action(
-        "Repair", palace_path, assume_yes=getattr(args, "yes", False)
-    ):
-        return
+        if total == 0:
+            print("  Nothing to repair.")
+            return
+
+        if not confirm_destructive_action(
+            "Repair", palace_path, assume_yes=getattr(args, "yes", False)
+        ):
+            return
+
+        _rebuild_palace_from_extraction(args, backend, col, total, palace_path)
+
+
+def _rebuild_palace_from_extraction(args, backend, col, total, palace_path):
+    """Extract every drawer, back the palace up, and rebuild the collection.
+
+    The caller holds the exclusive palace write lock and read ``col`` and ``total``
+    under it: a writer that added rows between the extraction and the rebuild would
+    otherwise lose them.
+    """
+    import shutil
+    from .migrate import contains_palace_database
+    from .repair import TruncationDetected, check_extraction_safety
 
     # Extract all drawers in batches
     print("\n  Extracting drawers...")
@@ -1157,10 +1174,18 @@ def cmd_mcp(args):
 
 def cmd_compress(args):
     """Compress drawers in a wing using AAAK Dialect."""
-    from .backends.chroma import ChromaBackend
-    from .dialect import Dialect
+    from .palace import exclusive_palace_writer
 
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
+    # Opening the palace can repair SQLite or quarantine index files, even for a dry run,
+    # so the write lock comes before the first open in both modes.
+    with exclusive_palace_writer(palace_path, operation="compress"):
+        return _compress_drawers(args, palace_path)
+
+
+def _compress_drawers(args, palace_path):
+    from .backends.chroma import ChromaBackend
+    from .dialect import Dialect
 
     # Load dialect (with optional entity config)
     config_path = args.config
@@ -1837,7 +1862,10 @@ def main():
         "variants": cmd_variants,
         "exclusions": cmd_exclusions,
     }
-    dispatch[args.command](args)
+    from .palace import exit_75_when_write_locked
+
+    with exit_75_when_write_locked():
+        dispatch[args.command](args)
 
 
 if __name__ == "__main__":
