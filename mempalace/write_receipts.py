@@ -2660,9 +2660,16 @@ def _validated_collection_row(
     )
 
 
-def _delete_filters_for_validated_row(
-    row: _ValidatedCollectionRow,
-) -> tuple[dict, Optional[dict]]:
+def _delete_filter_for_validated_row(row: _ValidatedCollectionRow) -> dict:
+    """Metadata ownership filter for deleting one validated row by id.
+
+    The filter only narrows an ids-delete by source, receipt and content-hash metadata.
+    Document content is never sent to the store as a filter: a ``where_document``
+    condition is evaluated by scanning every document in the collection, whatever
+    ``ids`` says. The content check is made in Python instead, under the exclusive write
+    lock, by comparing the row just read with the validated snapshot row
+    (:func:`_delete_validated_collection_rows`).
+    """
     metadata = dict(row.metadata)
     conditions = []
     source_identity = metadata.get(META_SOURCE_IDENTITY)
@@ -2687,32 +2694,25 @@ def _delete_filters_for_validated_row(
         conditions.append({META_RECEIPT_ID: receipt_id})
 
     content_hash = metadata.get(META_OUTPUT_CONTENT_HASH)
-    content_hash_matches_document = False
     if content_hash is not None:
         try:
             _require_sha256(content_hash, "validated row content hash")
         except ReceiptIdentityError as exc:
             raise ReceiptRecoveryError("validated row content identity is invalid") from exc
         conditions.append({META_OUTPUT_CONTENT_HASH: content_hash})
-        content_hash_matches_document = hmac.compare_digest(
+        if not row.document and not hmac.compare_digest(
             content_hash,
             sha256_bytes(row.document.encode("utf-8")),
-        )
+        ):
+            raise ReceiptRecoveryError(
+                "stale content hash on empty row cannot be content-bound for conditional deletion"
+            )
     elif not row.document:
         raise ReceiptRecoveryError(
             "legacy empty row cannot be content-bound for conditional deletion"
         )
 
-    where = conditions[0] if len(conditions) == 1 else {"$and": conditions}
-    if content_hash_matches_document:
-        where_document = None
-    elif row.document:
-        where_document = {"$regex": f"(?s)^{re.escape(row.document)}$"}
-    else:
-        raise ReceiptRecoveryError(
-            "stale content hash on empty row cannot be content-bound for conditional deletion"
-        )
-    return where, where_document
+    return conditions[0] if len(conditions) == 1 else {"$and": conditions}
 
 
 def _delete_validated_collection_rows(
@@ -2758,11 +2758,11 @@ def _delete_validated_collection_rows(
             raise ReceiptRecoveryError(
                 "validated row changed before conditional deletion; recovery remains required"
             )
-        where, where_document = _delete_filters_for_validated_row(expected)
-        delete_kwargs = {"ids": [expected.item_id], "where": where}
-        if where_document is not None:
-            delete_kwargs["where_document"] = where_document
-        _delete_collection_row_with_exact_filters(collection, delete_kwargs)
+        # The row just read equals the validated snapshot row (document, metadata and
+        # embedding, compared in Python above, under the exclusive write lock), so the
+        # delete names only that id plus its metadata ownership filter.
+        where = _delete_filter_for_validated_row(expected)
+        _delete_collection_row_by_id(collection, {"ids": [expected.item_id], "where": where})
         survivor = _collection_rows_for_ids(
             collection,
             [expected.item_id],
@@ -2777,21 +2777,25 @@ def _delete_validated_collection_rows(
     return deleted
 
 
-def _delete_collection_row_with_exact_filters(
+def _delete_collection_row_by_id(
     collection: Any,
     delete_kwargs: Mapping[str, Any],
 ) -> None:
-    """Use an exact-filter-capable delete surface or fail closed."""
+    """Delete one row by id with a metadata ownership filter, or fail closed.
+
+    Never passes ``where_document``: it scans the whole collection (about 88 MB read per
+    delete at 100k documents), and the content was already compared in Python.
+    """
+    if "where_document" in delete_kwargs:
+        raise ReceiptRecoveryError("purge must not send a document filter to the store")
     method = getattr(collection, "delete", None)
     if not callable(method):
         raise ReceiptRecoveryError("collection has no conditional delete surface")
-    if not _callable_accepts_keyword(method, "where_document"):
+    if not _callable_accepts_keyword(method, "where"):
         raw_collection = getattr(collection, "_collection", None)
         method = getattr(raw_collection, "delete", None)
-        if not callable(method) or not _callable_accepts_keyword(method, "where_document"):
-            raise ReceiptRecoveryError(
-                "collection cannot enforce content-bound conditional deletion"
-            )
+        if not callable(method) or not _callable_accepts_keyword(method, "where"):
+            raise ReceiptRecoveryError("collection cannot enforce ownership-bound deletion")
     result = method(**dict(delete_kwargs))
     if isinstance(result, Mapping) and "deleted" in result:
         deleted = result.get("deleted")
@@ -3290,7 +3294,7 @@ def _validate_recovery_collection_state(
             )
         if interrupted_attempt:
             validated = _validated_collection_row(item_id, row)
-            _delete_filters_for_validated_row(validated)
+            _delete_filter_for_validated_row(validated)  # validates ownership only
             interrupted_rows.append(validated)
     return _ManagedPurgeCapability(
         authority=_PURGE_AUTHORITY,
