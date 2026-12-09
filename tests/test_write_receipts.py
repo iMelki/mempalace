@@ -2419,7 +2419,9 @@ def test_delete_fails_closed_when_the_collection_cannot_take_an_ownership_filter
     assert recovery_path.exists()
 
 
-def test_stale_stored_content_hash_is_deleted_only_by_exact_snapshot_document(tmp_path):
+def test_stale_stored_content_hash_row_is_held_and_never_deleted(tmp_path):
+    # Round 3: a hash that is not the hash of its document cannot pin that document at the
+    # store, so the row is recorded and left in place instead of deleted.
     _, store, collection, source_locator, baseline, _ = _seed_receipted_recovery_source(tmp_path)
     original_document, original_metadata = collection.rows["baseline-row"]
     assert original_metadata[META_OUTPUT_CONTENT_HASH] == sha256_bytes(
@@ -2450,8 +2452,13 @@ def test_stale_stored_content_hash_is_deleted_only_by_exact_snapshot_document(tm
             local_path=False,
         )
 
-    assert deleted == ["baseline-row"]
-    assert collection.rows == {}
+    assert deleted == []
+    assert collection.rows["baseline-row"][0] == "STALE NOISE"
+    assert collection.delete_calls == 0
+    hold = recovery_path.with_name(recovery_path.name + ".hold")
+    assert json.loads(hold.read_text(encoding="utf-8"))["collections"]["drawers"]["item_ids"] == [
+        "baseline-row"
+    ]
 
 
 def test_pre_purge_validation_rejects_removed_rows_without_deleting(tmp_path):

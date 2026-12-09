@@ -7,6 +7,7 @@ validated snapshot in Python, and deletes only that id.
 """
 
 import copy
+import hashlib
 import json
 
 import pytest
@@ -101,10 +102,9 @@ def _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
         )
 
 
-@pytest.mark.parametrize("hash_state", ["legacy", "stale"])
-def test_purge_removes_exactly_the_matching_ids_and_sends_no_document_filter(tmp_path, hash_state):
+def test_purge_removes_exactly_the_matching_ids_and_sends_no_document_filter(tmp_path):
     store, collection, source_locator, baseline, snapshot, recovery_path = _legacy_source(
-        tmp_path, hash_state
+        tmp_path, "legacy"
     )
 
     deleted = _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
@@ -182,8 +182,11 @@ def test_delete_helper_refuses_a_document_filter(tmp_path):
     assert collection.delete_calls == 0
 
 
-def _multi_row_source(tmp_path, count=3):
-    """A receipted source with ``count`` content-hashed baseline rows (a verified purge)."""
+def _multi_row_source(tmp_path, count=3, bare_first=False):
+    """A receipted source with ``count`` content-hashed baseline rows (a verified purge).
+
+    With ``bare_first`` the first row loses its content hash, so it cannot be pinned.
+    """
     palace, store, run = _store_and_run(tmp_path)
     collection = _RecordingCollection()
     source_locator = "logical://recovery/multi"
@@ -206,6 +209,10 @@ def _multi_row_source(tmp_path, count=3):
         session.record_output(f"row-{index}", document)
     session.set_expected(drawers=count)
     baseline = session.complete()
+    if bare_first:
+        document, metadata = collection.rows["row-0"]
+        metadata = {k: v for k, v in metadata.items() if k != META_OUTPUT_CONTENT_HASH}
+        collection.rows["row-0"] = (document, metadata)
     snapshot = snapshot_managed_source_rows(
         collection,
         source_file=source_locator,
@@ -236,9 +243,13 @@ def test_row_changed_at_the_storage_boundary_is_not_deleted(tmp_path):
 
     collection.delete = swap_version_then_delete
 
-    with pytest.raises(ReceiptRecoveryError, match="did not remove the validated row"):
+    # The delete removes nothing, but the row now differs from its capture, so the purge
+    # cannot call the collection unchanged: it reports restore-failed and leaves the row.
+    with pytest.raises(ReceiptRecoveryError, match="restore-failed") as raised:
         _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
 
+    assert "did not remove the validated row" in str(raised.value)
+    assert recovery_path.with_name(recovery_path.name + ".restore-failed").exists()
     assert len(swapped) == 1
     pinned = swapped[0]["$and"]
     assert {"chunk_index": 0} in pinned
@@ -261,7 +272,9 @@ def test_bare_legacy_row_is_held_skipped_and_the_purge_goes_on(tmp_path):
     assert collection.rows == before  # the legacy row is untouched
     hold = recovery_path.with_name(recovery_path.name + ".hold")
     entry = json.loads(hold.read_text(encoding="utf-8"))
-    assert [h["item_ids"] for h in entry["holds"]] == [["baseline-row"]]
+    assert entry["collections"]["drawers"]["item_ids"] == ["baseline-row"]
+    assert entry["collections"]["drawers"]["kind"] == "legacy-skip"
+    assert entry["receipt_id"]
     assert "durable baseline row" not in hold.read_text(encoding="utf-8")
     assert recovery_path.exists()
 
@@ -306,7 +319,7 @@ def test_source_with_a_held_legacy_row_still_writes_its_new_chunks(tmp_path):
     holds = list(store.recoveries_dir.glob("*/*.hold"))
     assert len(holds) == 1
     entry = json.loads(holds[0].read_text(encoding="utf-8"))
-    assert [h["item_ids"] for h in entry["holds"]] == [["unstamped-legacy"]]
+    assert entry["collections"]["drawers"]["item_ids"] == ["unstamped-legacy"]
 
 
 def _fail_after_first_delete(collection):
@@ -339,7 +352,7 @@ def test_failure_after_first_delete_restores_every_row_and_reads_it_back(tmp_pat
     assert not recovery_path.with_name(recovery_path.name + ".hold").exists()
 
 
-def test_failed_restore_reports_restore_failed_and_writes_a_hold(tmp_path):
+def test_failed_restore_reports_restore_failed_and_writes_a_record(tmp_path):
     store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
         tmp_path
     )
@@ -354,8 +367,161 @@ def test_failed_restore_reports_restore_failed_and_writes_a_hold(tmp_path):
         _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
 
     assert "row-0" not in collection.rows  # the first row stays deleted: nothing hid that
-    hold = recovery_path.with_name(recovery_path.name + ".hold")
-    entry = json.loads(hold.read_text(encoding="utf-8"))
-    assert {"row-0", "row-1"} <= set(entry["holds"][0]["item_ids"])
-    assert "durable baseline row" not in hold.read_text(encoding="utf-8")
+    record_path = recovery_path.with_name(recovery_path.name + ".restore-failed")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert "row-0" in record["item_ids"]
+    assert "durable baseline row" not in record_path.read_text(encoding="utf-8")
+    assert not recovery_path.with_name(recovery_path.name + ".hold").exists()  # different kind
     assert recovery_path.exists()
+
+
+def test_stale_hash_row_is_held_even_when_its_document_could_change_unseen(tmp_path):
+    """A hash that is not the hash of the document cannot protect that document.
+
+    The document may change while the metadata the filter checks stays the same, so the
+    row is held and no delete is ever sent for it.
+    """
+    store, collection, source_locator, baseline, snapshot, recovery_path = _legacy_source(
+        tmp_path, "stale"
+    )
+    before = copy.deepcopy(collection.rows)
+
+    deleted = _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+
+    assert deleted == []
+    assert collection.delete_arguments == []
+    assert collection.rows == before
+    entry = json.loads(recovery_path.with_name(recovery_path.name + ".hold").read_text("utf-8"))
+    assert entry["collections"]["drawers"]["item_ids"] == ["baseline-row"]
+
+
+def test_hold_that_cannot_be_written_stops_the_purge_before_any_delete(tmp_path, monkeypatch):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path, bare_first=True
+    )
+    before = copy.deepcopy(collection.rows)
+
+    def refuse(*args, **kwargs):
+        raise OSError("disk refused the hold")
+
+    monkeypatch.setattr(write_receipts_module, "_atomic_write_json", refuse)
+
+    with pytest.raises(ReceiptRecoveryError, match="could not record the purge hold"):
+        _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+
+    assert collection.delete_arguments == []
+    assert collection.rows == before
+
+
+def _held_ids(store, recovery_path, baseline, collection):
+    recovery = write_receipts_module._load_rewrite_recovery(
+        recovery_path, expected_source_identity=baseline["source"]["identity"]
+    )
+    return write_receipts_module._verified_held_ids(recovery, "drawers", collection)
+
+
+def test_finalization_exempts_a_held_row_only_while_it_equals_its_snapshot_row(tmp_path):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path, bare_first=True
+    )
+    deleted = _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+    assert deleted == ["row-1", "row-2"]
+    assert _held_ids(store, recovery_path, baseline, collection) == {"row-0"}
+
+    document, metadata = collection.rows["row-0"]
+    collection.rows["row-0"] = (document + " replaced", metadata)
+    with pytest.raises(ReceiptRecoveryError, match="missing or was replaced"):
+        _held_ids(store, recovery_path, baseline, collection)
+
+    collection.rows.pop("row-0")
+    with pytest.raises(ReceiptRecoveryError, match="missing or was replaced"):
+        _held_ids(store, recovery_path, baseline, collection)
+
+
+def test_a_hold_bound_to_another_rewrite_exempts_nothing(tmp_path):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path, bare_first=True
+    )
+    _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+    hold = recovery_path.with_name(recovery_path.name + ".hold")
+    record = json.loads(hold.read_text(encoding="utf-8"))
+    record["receipt_id"] = "00000000-0000-4000-8000-000000000000"
+    hold.write_text(json.dumps(record), encoding="utf-8")
+
+    assert _held_ids(store, recovery_path, baseline, collection) == set()
+
+
+def test_restore_failed_record_blocks_finalization(tmp_path):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path
+    )
+    recovery_path.with_name(recovery_path.name + ".restore-failed").write_text("{}", "utf-8")
+
+    with pytest.raises(ReceiptRecoveryError, match="restore-failed record exists"):
+        _held_ids(store, recovery_path, baseline, collection)
+
+
+def test_rollback_reports_restore_failed_when_a_surviving_row_was_changed(tmp_path):
+    """The second row is changed by another writer before the failure; it must not read as unchanged."""
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path
+    )
+    real_delete = collection.delete
+    state = {"calls": 0}
+
+    def delete(*, ids=None, where=None, where_document=None):
+        state["calls"] += 1
+        if state["calls"] == 2:
+            document, metadata = collection.rows["row-1"]
+            collection.rows["row-1"] = ("changed by another writer", metadata)
+            raise RuntimeError("store went away during the second delete")
+        return real_delete(ids=ids, where=where, where_document=where_document)
+
+    collection.delete = delete
+
+    with pytest.raises(ReceiptRecoveryError, match="restore-failed") as raised:
+        _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+
+    assert "restore-unverified" in str(raised.value)
+    assert collection.rows["row-1"][0] == "changed by another writer"  # left untouched
+    assert "row-0" in collection.rows  # the deleted row was put back
+    record_path = recovery_path.with_name(recovery_path.name + ".restore-failed")
+    assert json.loads(record_path.read_text(encoding="utf-8"))["item_ids"] == ["row-1"]
+    assert recovery_path.exists()
+
+
+def test_held_row_with_the_id_of_a_generated_output_refuses_the_source_first(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    source = project / "collide.md"
+    source.write_text(_long_source_text("first", lines=30), encoding="utf-8")
+    _, store, first_run = _store_and_run(tmp_path, config={"pipeline": "same"})
+    collection = _MemoryCollection()
+    kwargs = {
+        "filepath": source,
+        "project_path": project,
+        "collection": collection,
+        "wing": "project",
+        "rooms": [{"name": "general", "description": "general"}],
+        "agent": "test-runner",
+        "dry_run": False,
+        "receipt_store": store,
+    }
+    process_file(receipt_run=first_run, **kwargs)
+    old_chunks = len(collection.rows)
+    canonical = next(iter(collection.rows.values()))[1]["source_file"]
+    # An unstamped legacy row that sits exactly on the id the rewrite will give chunk `old_chunks`.
+    colliding = (
+        "drawer_project_general_"
+        + hashlib.sha256((canonical + str(old_chunks)).encode()).hexdigest()[:24]
+    )
+    collection.rows[colliding] = ("legacy text", {"source_file": canonical})
+    source.write_text(_long_source_text("second", lines=300), encoding="utf-8")
+    before = copy.deepcopy(collection.rows)
+    second_run = store.create_run(caller="test-runner", mode="test", config={"pipeline": "same"})
+
+    with pytest.raises(ReceiptRecoveryError, match="same id as an output"):
+        process_file(receipt_run=second_run, **kwargs)
+
+    assert collection.rows == before  # nothing was deleted or written
+    assert colliding in collection.rows
