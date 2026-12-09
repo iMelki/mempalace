@@ -772,14 +772,31 @@ def _as_list(v: Any) -> list:
     return [v]
 
 
+def _canonical_palace_path(path: Any) -> str:
+    """Resolve a palace path once, at open, to the directory it names right now.
+
+    A relative path depends on the working directory and a symlink or junction can be
+    retargeted later, so anything that must keep meaning "this palace" (the client cache,
+    the write lock, a reopen) uses this resolved form and never resolves the caller's
+    spelling again.
+    """
+    return os.path.realpath(os.fspath(path))
+
+
 @dataclass(frozen=True)
 class _CollectionOrigin:
-    """Everything needed to fetch this collection again after a palace reopen."""
+    """Everything needed to fetch this collection again after a palace reopen.
+
+    ``palace_path`` is the canonical (resolved) palace directory captured when the
+    collection was opened. It is what the write lock and any reopen use.
+    ``requested_path`` keeps the caller's own spelling for callers that need it.
+    """
 
     backend: Any  # weakref.ref[ChromaBackend]; weak so a handle never pins a backend
     palace_path: str
     collection_name: str
     ef_kwargs: dict = field(default_factory=dict)
+    requested_path: Optional[str] = None
 
 
 class ChromaCollection(BaseCollection):
@@ -1189,6 +1206,7 @@ class ChromaBackend(BaseBackend):
 
             raise BackendClosedError("ChromaBackend has been closed")
 
+        palace_path = _canonical_palace_path(palace_path)  # one cache entry per real palace
         cached = self._clients.get(palace_path)
         cached_inode, cached_mtime = self._freshness.get(palace_path, (0, 0.0))
         current_inode, current_mtime = self._db_stat(palace_path)
@@ -1340,9 +1358,12 @@ class ChromaBackend(BaseBackend):
         """
         palace_ref, collection_name, create, options = _normalize_get_collection_args(args, kwargs)
 
-        palace_path = palace_ref.local_path
-        if palace_path is None:
+        requested_path = palace_ref.local_path
+        if requested_path is None:
             raise PalaceNotFoundError("ChromaBackend requires PalaceRef.local_path")
+        # Resolve once, here; the client cache, the handle registry and the origin all
+        # key on this canonical path so a chdir or a retargeted symlink cannot move them.
+        palace_path = _canonical_palace_path(requested_path)
 
         if not create and not os.path.isdir(palace_path):
             raise PalaceNotFoundError(palace_path)
@@ -1385,6 +1406,7 @@ class ChromaBackend(BaseBackend):
                 palace_path=palace_path,
                 collection_name=collection_name,
                 ef_kwargs=ef_kwargs,
+                requested_path=os.fspath(requested_path),
             ),
         )
         self._handles.setdefault(palace_path, weakref.WeakSet()).add(handle)
@@ -1410,6 +1432,7 @@ class ChromaBackend(BaseBackend):
         """
         if self._closed:
             return False
+        palace_path = _canonical_palace_path(palace_path)
         if palace_path not in self._clients:
             return False
         self.close_palace(palace_path)
@@ -1430,6 +1453,7 @@ class ChromaBackend(BaseBackend):
         path = palace.local_path if isinstance(palace, PalaceRef) else palace
         if path is None:
             return
+        path = _canonical_palace_path(path)
         client = self._clients.pop(path, None)
         self._freshness.pop(path, None)
         if client is not None:
