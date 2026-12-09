@@ -1094,6 +1094,56 @@ class ChromaCollection(BaseCollection):
 # ---------------------------------------------------------------------------
 
 
+# chromadb keeps one "system" per persist directory and finds it by PATH TEXT
+# (``SharedSystemClient._identifier_to_system``). A directory replaced under the same
+# path would be handed the old system, so its identity and lock would bind to the old
+# directory's files. This records which directory identity (``PalaceIdentity.key``) each
+# live system was opened for, so a reopen can tell a replaced directory from the same one.
+_PATH_BOUND_KEYS: dict[str, Any] = {}
+_PATH_BOUND_LOCK = threading.Lock()
+
+
+def _release_path_bound_system(palace_path: str, identity: PalaceIdentity) -> None:
+    """Never let a new directory at ``palace_path`` inherit a system built for another one.
+
+    * No live system for the path: nothing to do (a stale record is dropped).
+    * A live system opened for this same directory: shared as before.
+    * A live system opened for a different directory, with handles still open: refuse
+      with :class:`PalaceIdentityError`; those handles must be closed first.
+    * A live system for a different directory that no handle references any more: evict
+      it, stop it, and verify it is gone before anything is constructed.
+    """
+    from chromadb.api.shared_system_client import SharedSystemClient
+
+    with _PATH_BOUND_LOCK:
+        if palace_path not in SharedSystemClient._identifier_to_system:
+            _PATH_BOUND_KEYS.pop(palace_path, None)
+            return
+        recorded = _PATH_BOUND_KEYS.get(palace_path)
+        if recorded is None or recorded == identity.key:
+            return
+        references = SharedSystemClient._identifier_to_refcount.get(palace_path, 0)
+        if references > 0:
+            raise PalaceIdentityError(
+                f"palace identity refused: {palace_path} is held open by a ChromaDB system "
+                f"opened for a different directory ({references} handle(s) still open); "
+                "close the old handles before opening the replacement directory."
+            )
+        stale = SharedSystemClient._identifier_to_system.pop(palace_path, None)
+        SharedSystemClient._identifier_to_refcount.pop(palace_path, None)
+        if stale is not None:
+            try:
+                stale.stop()
+            except Exception:
+                logger.debug("stopping an evicted ChromaDB system failed", exc_info=True)
+        if palace_path in SharedSystemClient._identifier_to_system:
+            raise PalaceIdentityError(
+                f"palace identity refused: the stale ChromaDB system for {palace_path} "
+                "could not be evicted."
+            )
+        _PATH_BOUND_KEYS.pop(palace_path, None)
+
+
 class ChromaBackend(BaseBackend):
     """MemPalace's default ChromaDB backend.
 
@@ -1263,8 +1313,10 @@ class ChromaBackend(BaseBackend):
             cached = None
 
         if cached is None:
+            _release_path_bound_system(palace_path, identity)
             ChromaBackend._prepare_palace_for_open(palace_path)
             opened = chromadb.PersistentClient(path=palace_path)
+            _PATH_BOUND_KEYS[palace_path] = key
             try:
                 identity.verify()  # the directory must still be the one just opened
             except PalaceIdentityError:

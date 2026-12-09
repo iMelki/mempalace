@@ -502,6 +502,10 @@ def mine_palace_lock(palace_path):
     once the lock is held it is verified, and the lock is refused with
     ``PalaceIdentityError`` if the directory is no longer the one that was opened.
 
+    The context manager yields the :class:`PalaceIdentity` it locked and verified. A caller
+    that goes on to write binds exactly that identity (``managed_write_scope`` does); it never
+    stats the path again.
+
     Its lock-path sentinel persists for the same reason as ``mine_lock``:
     deleting a path while another process may still have the previous file
     identity open can split the cross-process exclusion boundary. Descriptor
@@ -542,7 +546,7 @@ def mine_palace_lock(palace_path):
                     f"another `mempalace mine` is already running against {resolved}"
                 ) from exc
         identity.verify(for_write=True)  # hold the lock first, then refuse if the directory moved
-        yield
+        yield identity
     finally:
         if acquired:
             try:

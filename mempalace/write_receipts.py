@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
-from .palace_identity import PalaceIdentity, capture_palace_identity
+from .palace_identity import PalaceIdentity, PalaceIdentityError, capture_palace_identity
 from .version import __version__
 
 RECEIPT_SCHEMA = "mempalace-source-write-receipt/v1"
@@ -150,7 +150,8 @@ def managed_write_scope(
     ``lock_factory`` as is and verified when a nested scope reuses the held lock. A path
     is resolved once into an identity, and palaces are compared by file identity, not by
     path text. A path that does not exist yet has no identity: it is handed on as a path
-    for ``lock_factory`` to create, and compared by path.
+    for ``lock_factory`` to create. Either way the factory yields the :class:`PalaceIdentity`
+    it locked, and the scope binds that identity and nothing else.
     """
     identity = _identity_of(palace_path)
     resolved = (
@@ -167,18 +168,27 @@ def managed_write_scope(
         yield current
         return
 
-    with lock_factory(identity if identity is not None else str(resolved)):
-        if identity is None:
-            # The lock factory may have just created the directory: bind the scope to the
-            # directory that now exists, so later checks compare file identity, not path text.
-            identity = _identity_of(resolved)
-            if identity is not None:
-                resolved = Path(identity.path)
+    with lock_factory(identity if identity is not None else str(resolved)) as locked:
+        # The lock factory yields the identity it locked. The scope binds exactly that
+        # identity: it is never re-captured from the path, and a missing, file-less or
+        # unverifiable one refuses.
+        if not isinstance(locked, PalaceIdentity):
+            raise PalaceIdentityError(
+                "palace identity refused: the lock factory did not yield the identity it "
+                "locked, so the write scope cannot be bound to a verified directory."
+            )
+        locked.verify(for_write=True)  # directory replaced between the lock and the scope
+        if identity is not None and locked.key != identity.key:
+            raise PalaceIdentityError(
+                f"palace identity refused: the lock was taken on {locked.path}, not on the "
+                f"directory the scope was opened on ({identity.path})."
+            )
+        resolved = Path(locked.path)
         state = _ManagedWriteScope(
             authority=_MANAGED_WRITE_AUTHORITY,
             palace_path=resolved,
             nonce=object(),
-            file_id=identity.file_id if identity is not None and identity.has_file_id else None,
+            file_id=locked.file_id,
         )
         token = _MANAGED_WRITE_SCOPE.set(state)
         try:

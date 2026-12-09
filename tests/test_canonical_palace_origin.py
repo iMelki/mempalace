@@ -553,7 +553,7 @@ def _creating_lock(target):
     """A stand-in lock factory that, like mine_palace_lock, creates a missing palace."""
     path = target.path if hasattr(target, "path") else target
     os.makedirs(path, exist_ok=True)
-    yield
+    yield capture_palace_identity(path)
 
 
 @pytest.mark.parametrize("replacement", ["deleted", "file"])
