@@ -539,11 +539,23 @@ def test_changed_project_source_to_zero_output_purges_prior_and_legacy_rows(tmp_
     first = _current_for_path(store, source)
     collection.rows["legacy-drawer"] = (
         "legacy semantic output",
-        {"source_file": str(source), "wing": "project", "room": "general"},
+        {
+            "source_file": str(source),
+            "wing": "project",
+            "room": "general",
+            "chunk_index": 0,
+            "filed_at": "2026-01-01T00:00:00",
+        },
     )
     closets.rows["legacy-closet"] = (
         "legacy index output",
-        {"source_file": str(source), "wing": "project", "room": "general"},
+        {
+            "source_file": str(source),
+            "wing": "project",
+            "room": "general",
+            "chunk_index": 0,
+            "filed_at": "2026-01-01T00:00:00",
+        },
     )
 
     source.write_text("now tiny", encoding="utf-8")
@@ -977,7 +989,13 @@ def test_changed_conversation_to_zero_output_replaces_every_prior_row(tmp_path):
     first_ids = {item["id"] for item in first["outputs"]["identities"]}
     collection.rows["legacy-conversation-row"] = (
         "legacy transcript output",
-        {"source_file": str(source), "wing": "conversations", "room": "general"},
+        {
+            "source_file": str(source),
+            "wing": "conversations",
+            "room": "general",
+            "chunk_index": 0,
+            "filed_at": "2026-01-01T00:00:00",
+        },
     )
 
     source.write_text("now tiny", encoding="utf-8")
@@ -4434,7 +4452,13 @@ def test_receiptless_raw_local_alias_is_purged_safely(tmp_path):
     collection = _MemoryCollection()
     collection.rows["legacy-alias"] = (
         "legacy",
-        {"source_file": str(raw_alias), "wing": "project", "room": "general"},
+        {
+            "source_file": str(raw_alias),
+            "wing": "project",
+            "room": "general",
+            "chunk_index": 0,
+            "filed_at": "2026-01-01T00:00:00",
+        },
     )
 
     process_file(

@@ -1613,14 +1613,18 @@ def purge_managed_source_snapshot(
         local_path=local_path,
         source_aliases=source_aliases,
     )
-    deleted = _delete_validated_collection_rows(collection, capability)
-    remaining = _managed_source_row_ids(
-        collection,
-        source_file=source_file,
-        source_identity=source_identity,
-        local_path=local_path,
-        source_aliases=source_aliases,
-    )
+    deleted, held = _purge_validated_rows(collection, capability)
+    remaining = [
+        item_id
+        for item_id in _managed_source_row_ids(
+            collection,
+            source_file=source_file,
+            source_identity=source_identity,
+            local_path=local_path,
+            source_aliases=source_aliases,
+        )
+        if item_id not in held
+    ]
     if remaining:
         raise ReceiptRecoveryError(
             "managed source changed during conditional purge; recovery remains required "
@@ -2660,15 +2664,18 @@ def _validated_collection_row(
     )
 
 
-def _delete_filter_for_validated_row(row: _ValidatedCollectionRow) -> dict:
-    """Metadata ownership filter for deleting one validated row by id.
+def _delete_filter_for_validated_row(row: _ValidatedCollectionRow) -> Optional[dict]:
+    """Storage-enforced version pin for deleting one validated row by id.
 
-    The filter only narrows an ids-delete by source, receipt and content-hash metadata.
-    Document content is never sent to the store as a filter: a ``where_document``
-    condition is evaluated by scanning every document in the collection, whatever
-    ``ids`` says. The content check is made in Python instead, under the exclusive write
-    lock, by comparing the row just read with the validated snapshot row
-    (:func:`_delete_validated_collection_rows`).
+    The filter narrows an ids-delete by source, receipt and row-version metadata: the
+    source file, the chunk index, and the stored content hash or the write timestamp
+    (``filed_at``). Document content is never sent to the store as a filter: a
+    ``where_document`` condition is evaluated by scanning every document in the
+    collection, whatever ``ids`` says.
+
+    Returns ``None`` when the row carries no version metadata at all (a legacy row with
+    neither a content hash nor a chunk index plus write timestamp). Such a row cannot be
+    verified at the storage boundary, so the caller records it and skips it.
     """
     metadata = dict(row.metadata)
     conditions = []
@@ -2712,14 +2719,163 @@ def _delete_filter_for_validated_row(row: _ValidatedCollectionRow) -> dict:
             "legacy empty row cannot be content-bound for conditional deletion"
         )
 
+    chunk_index = metadata.get("chunk_index")
+    if isinstance(chunk_index, int) and not isinstance(chunk_index, bool):
+        conditions.append({"chunk_index": chunk_index})
+    filed_at = metadata.get("filed_at")
+    if isinstance(filed_at, str) and filed_at:
+        conditions.append({"filed_at": filed_at})
+    has_version = content_hash is not None or (
+        isinstance(chunk_index, int)
+        and not isinstance(chunk_index, bool)
+        and isinstance(filed_at, str)
+        and bool(filed_at)
+    )
+    if not has_version:
+        return None
     return conditions[0] if len(conditions) == 1 else {"$and": conditions}
+
+
+def _row_matches_capture(
+    actual: tuple[str, dict, Optional[tuple[Any, ...]]],
+    expected: _ValidatedCollectionRow,
+) -> bool:
+    document, metadata, embedding = actual
+    return (
+        document == expected.document
+        and dict(metadata) == dict(expected.metadata)
+        and _embedding_matches_stored(embedding, expected.embedding)
+    )
+
+
+def _restore_captured_rows(
+    collection: Any,
+    captured: Sequence[_ValidatedCollectionRow],
+) -> bool:
+    """Put back captured rows that are missing, then read all of them back.
+
+    Never overwrites a row that is present: a row still in the store was not removed by
+    this purge, so it is not ours to touch. Returns True only when every row that had
+    to be put back reads back equal to its capture.
+    """
+    try:
+        current = _collection_rows_for_ids(
+            collection,
+            [row.item_id for row in captured],
+            require_all=False,
+            include_embeddings=True,
+        )
+        missing = [row for row in captured if row.item_id not in current]
+        if missing:
+            kwargs: dict[str, Any] = {
+                "ids": [row.item_id for row in missing],
+                "documents": [row.document for row in missing],
+                "metadatas": [dict(row.metadata) for row in missing],
+            }
+            if all(row.embedding is not None for row in missing):
+                kwargs["embeddings"] = [list(row.embedding or ()) for row in missing]
+            collection.add(**kwargs)
+        after = _collection_rows_for_ids(
+            collection,
+            [row.item_id for row in missing],
+            require_all=False,
+            include_embeddings=True,
+        )
+        return all(
+            row.item_id in after and _row_matches_capture(after[row.item_id], row)
+            for row in missing
+        )
+    except Exception:  # noqa: BLE001 - any failure here means the restore is unproven
+        return False
+
+
+def _purge_hold_path(recovery_path: Path) -> Path:
+    # Not a ``.json`` file, so recovery discovery never mistakes it for a rewrite recovery.
+    return recovery_path.with_name(recovery_path.name + ".hold")
+
+
+def _read_purge_holds(recovery_path: Path) -> list[dict]:
+    """Hold entries recorded for one recovery; unreadable means none are trusted."""
+    try:
+        value = json.loads(_purge_hold_path(recovery_path).read_text(encoding="utf-8"))
+        holds = value["holds"]
+        return [dict(entry) for entry in holds if isinstance(entry, dict)]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def _held_ids_for_collection(recovery_path: Path, collection_name: str) -> set[str]:
+    return {
+        item_id
+        for entry in _read_purge_holds(recovery_path)
+        if entry.get("collection") == collection_name
+        for item_id in entry.get("item_ids", ())
+        if isinstance(item_id, str)
+    }
+
+
+def _write_purge_hold(
+    capability: _ManagedPurgeCapability,
+    *,
+    reason: str,
+    item_ids: Sequence[str],
+) -> Optional[Path]:
+    """Record rows the purge refused to touch next to the durable recovery file.
+
+    The entry names ids only, never documents, and adds to any earlier entry for the same
+    recovery (one per collection). Returns None if it cannot be written; the caller still
+    fails closed on the rows it could not verify.
+    """
+    path = _purge_hold_path(capability.recovery_path)
+    holds = [
+        entry
+        for entry in _read_purge_holds(capability.recovery_path)
+        if entry.get("collection") != capability.collection_name
+    ]
+    holds.append(
+        {
+            "collection": capability.collection_name,
+            "reason": reason,
+            "item_ids": sorted(item_ids),
+        }
+    )
+    entry = {
+        "kind": "purge-hold",
+        "receipt_id": capability.receipt_id,
+        "holds": holds,
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        _atomic_write_json(path, entry, immutable=False)
+    except Exception:  # noqa: BLE001 - the hold is evidence; the refusal does not depend on it
+        _LOGGER.warning("could not write purge hold for receipt %s", capability.receipt_id)
+        return None
+    return path
 
 
 def _delete_validated_collection_rows(
     collection: Any,
     capability: _ManagedPurgeCapability,
 ) -> list[str]:
-    """Consume private recovery authority using ID+ownership+content filters."""
+    """Delete the verifiable rows; held rows are skipped (see ``_purge_validated_rows``)."""
+    return _purge_validated_rows(collection, capability)[0]
+
+
+def _purge_validated_rows(
+    collection: Any,
+    capability: _ManagedPurgeCapability,
+) -> tuple[list[str], list[str]]:
+    """Consume private recovery authority using ID+version-pin deletes, all or nothing.
+
+    Every row is read and compared with its validated snapshot row before the first
+    delete, and that read is the capture. Each delete names the id and a metadata filter
+    that pins the row version, so the store refuses to remove a row changed after the
+    read. A row with no version metadata is recorded in a hold entry and skipped, never
+    deleted unverified; the purge goes on with the other rows and returns
+    ``(deleted_ids, held_ids)`` instead of failing the whole source. If a delete fails after earlier deletes, the captured rows are put
+    back and read back before the failure is reported as "unchanged"; when that readback
+    fails the failure says restore-failed and a hold entry is written.
+    """
     if (
         not isinstance(capability, _ManagedPurgeCapability)
         or capability.authority is not _PURGE_AUTHORITY
@@ -2742,7 +2898,8 @@ def _delete_validated_collection_rows(
     ):
         raise ReceiptRecoveryError("purge capability snapshot authority is invalid")
 
-    deleted = []
+    planned: list[tuple[_ValidatedCollectionRow, dict]] = []
+    held: list[str] = []
     for expected in capability.rows:
         current = _collection_rows_for_ids(
             collection,
@@ -2758,23 +2915,52 @@ def _delete_validated_collection_rows(
             raise ReceiptRecoveryError(
                 "validated row changed before conditional deletion; recovery remains required"
             )
-        # The row just read equals the validated snapshot row (document, metadata and
-        # embedding, compared in Python above, under the exclusive write lock), so the
-        # delete names only that id plus its metadata ownership filter.
         where = _delete_filter_for_validated_row(expected)
-        _delete_collection_row_by_id(collection, {"ids": [expected.item_id], "where": where})
-        survivor = _collection_rows_for_ids(
-            collection,
-            [expected.item_id],
-            require_all=False,
+        if where is None:
+            held.append(expected.item_id)
+        else:
+            planned.append((expected, where))
+    if held:
+        _write_purge_hold(
+            capability,
+            reason="legacy row has no version metadata; not deleted unverified",
+            item_ids=held,
         )
-        if expected.item_id in survivor:
-            raise ReceiptRecoveryError(
-                "conditional delete did not remove the validated row; "
-                "a concurrent replacement may have survived"
+
+    deleted: list[str] = []
+    attempted: list[_ValidatedCollectionRow] = []
+    try:
+        for expected, where in planned:
+            attempted.append(expected)
+            _delete_collection_row_by_id(collection, {"ids": [expected.item_id], "where": where})
+            survivor = _collection_rows_for_ids(collection, [expected.item_id], require_all=False)
+            if expected.item_id in survivor:
+                raise ReceiptRecoveryError(
+                    "conditional delete did not remove the validated row; "
+                    "a concurrent replacement may have survived"
+                )
+            deleted.append(expected.item_id)
+    except Exception as exc:
+        restored = _restore_captured_rows(collection, attempted)
+        if restored:
+            note = (
+                f"purge failed after {len(deleted)} delete(s); captured rows were restored and "
+                "read back, collection unchanged"
             )
-        deleted.append(expected.item_id)
-    return deleted
+            _LOGGER.warning("%s", note)
+            if hasattr(exc, "add_note"):
+                exc.add_note(note)
+            raise
+        _write_purge_hold(
+            capability,
+            reason="purge failed and restoring the captured rows could not be verified",
+            item_ids=[row.item_id for row in attempted],
+        )
+        raise ReceiptRecoveryError(
+            f"restore-failed: purge failed after {len(deleted)} delete(s) and the captured rows "
+            f"could not be verified as restored; hold recorded, recovery remains required: {exc}"
+        ) from exc
+    return deleted, held
 
 
 def _delete_collection_row_by_id(
@@ -2901,6 +3087,9 @@ def _verify_committed_rewrite_state(
         collection = collections[name]
         expected = {item["id"]: item for item in outputs if item["collection"] == name}
         represented = _represented_snapshot_source_ids(collection, recovery=recovery)
+        # Legacy rows the purge held (recorded, never deleted) are not part of the
+        # committed representation; every other extra row still fails the proof.
+        represented -= _held_ids_for_collection(recovery.path, name)
         if represented != set(expected):
             raise ReceiptRecoveryError(
                 "committed source representation does not exactly match COMPLETE"
