@@ -70,6 +70,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
 from .backends.chroma import ChromaBackend
+from .palace import writes_under_palace_lock
 
 
 COLLECTION_NAME = "mempalace_drawers"
@@ -953,6 +954,7 @@ def print_same_filename_plan(
     print("        PERMANENTLY out of scope (operator decision, iMelki/mempalace#19).")
 
 
+@writes_under_palace_lock("dedup --same-filename", lambda: _get_palace_path())
 def apply_same_filename_dedup(
     palace_path=None,
     dry_run=True,
@@ -1206,6 +1208,7 @@ def show_stats(
     return metrics
 
 
+@writes_under_palace_lock("dedup", lambda: _get_palace_path())
 def dedup_palace(
     palace_path=None,
     threshold=DEFAULT_THRESHOLD,

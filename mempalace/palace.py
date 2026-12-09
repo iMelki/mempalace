@@ -540,6 +540,64 @@ def mine_palace_lock(palace_path: str):
         lf.close()
 
 
+class PalaceWriteLocked(MineAlreadyRunning):
+    """Raised when an offline writer is refused because another writer holds the palace lock."""
+
+
+@contextlib.contextmanager
+def exclusive_palace_writer(palace_path: str, *, operation: str):
+    """Hold the managed palace write scope for an offline writer, or refuse.
+
+    Offline tools (repair, dedup, compress) mutate the same Chroma database the miner
+    and the MCP write tools mutate. They take the same per-palace lock through
+    ``managed_write_scope`` instead of writing underneath a running writer, and they
+    refuse with :class:`PalaceWriteLocked` when another writer already holds it.
+    Nested use inside an already-held scope for the same palace reuses that scope.
+    """
+    from .write_receipts import managed_write_scope
+
+    stack = contextlib.ExitStack()
+    try:
+        stack.enter_context(managed_write_scope(palace_path, lock_factory=mine_palace_lock))
+    except MineAlreadyRunning as exc:
+        raise PalaceWriteLocked(
+            f"{operation} refused: another writer holds the palace write lock for "
+            f"{palace_path}. Wait for it to finish and run {operation} again."
+        ) from exc
+    with stack:
+        yield
+
+
+def writes_under_palace_lock(operation: str, default_palace_path=None):
+    """Decorate an offline writer so its live (non dry-run) calls hold the palace lock.
+
+    ``dry_run`` is read from the call's arguments (default ``True`` when the function has
+    no such parameter default). Dry runs never take the lock. ``default_palace_path`` is
+    called when the caller passes no ``palace_path``.
+    """
+    import functools
+    import inspect
+
+    def decorate(func):
+        signature = inspect.signature(func)
+
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            if bound.arguments.get("dry_run", True):
+                return func(*args, **kwargs)
+            palace_path = bound.arguments.get("palace_path")
+            if not palace_path and default_palace_path is not None:
+                palace_path = default_palace_path()
+            with exclusive_palace_writer(palace_path, operation=operation):
+                return func(*args, **kwargs)
+
+        return wrapper
+
+    return decorate
+
+
 # Backward-compatible alias (previous patch iteration used a single global
 # lock). Kept so third-party callers that imported it continue to work; new
 # code should use `mine_palace_lock(palace_path)` for per-palace scoping.

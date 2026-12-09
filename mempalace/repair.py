@@ -395,29 +395,32 @@ def prune_corrupt(palace_path=None, confirm=False):
         print("  Re-run with --confirm to actually delete.")
         return
 
-    col = _get_chroma_backend_cls()().get_collection(palace_path, COLLECTION_NAME)
-    before = col.count()
-    print(f"  Collection size before: {before:,}")
+    from .palace import exclusive_palace_writer
 
-    batch = 100
-    deleted = 0
-    failed = 0
-    for i in range(0, len(bad_ids), batch):
-        chunk = bad_ids[i : i + batch]
-        try:
-            col.delete(ids=chunk)
-            deleted += len(chunk)
-        except Exception:
-            for sid in chunk:
-                try:
-                    col.delete(ids=[sid])
-                    deleted += 1
-                except Exception:
-                    failed += 1
-        if (i // batch) % 20 == 0:
-            print(f"    deleted {deleted}/{len(bad_ids)}  (failed: {failed})")
+    with exclusive_palace_writer(palace_path, operation="repair prune"):
+        col = _get_chroma_backend_cls()().get_collection(palace_path, COLLECTION_NAME)
+        before = col.count()
+        print(f"  Collection size before: {before:,}")
 
-    after = col.count()
+        batch = 100
+        deleted = 0
+        failed = 0
+        for i in range(0, len(bad_ids), batch):
+            chunk = bad_ids[i : i + batch]
+            try:
+                col.delete(ids=chunk)
+                deleted += len(chunk)
+            except Exception:
+                for sid in chunk:
+                    try:
+                        col.delete(ids=[sid])
+                        deleted += 1
+                    except Exception:
+                        failed += 1
+            if (i // batch) % 20 == 0:
+                print(f"    deleted {deleted}/{len(bad_ids)}  (failed: {failed})")
+
+        after = col.count()
     print(f"\n  Deleted: {deleted:,}")
     print(f"  Failed:  {failed:,}")
     print(f"  Collection size: {before:,} → {after:,}")
@@ -730,7 +733,23 @@ def iter_drawers_from_sqlite(
         conn.close()
 
 
-def repair_sqlite_replay(  # noqa: C901
+def repair_sqlite_replay(palace_path: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Rebuild the drawers vector index from SQLite metadata rows.
+
+    A live (non dry-run) replay takes the exclusive palace write lock, like every other
+    writer, and is refused with ``PalaceWriteLocked`` while another writer holds it.
+    See :func:`_repair_sqlite_replay` for the arguments.
+    """
+    if kwargs.get("dry_run"):
+        return _repair_sqlite_replay(palace_path, *args, **kwargs)
+    from .palace import exclusive_palace_writer
+
+    resolved = os.path.abspath(os.path.expanduser(palace_path))
+    with exclusive_palace_writer(resolved, operation="repair --mode sqlite-replay"):
+        return _repair_sqlite_replay(palace_path, *args, **kwargs)
+
+
+def _repair_sqlite_replay(  # noqa: C901
     palace_path: str,
     *,
     dry_run: bool = False,
@@ -1091,6 +1110,22 @@ def repair_sqlite_replay(  # noqa: C901
 
 
 def rebuild_index(palace_path=None, confirm_truncation_ok: bool = False):
+    """Rebuild the HNSW index from scratch, holding the exclusive palace write lock.
+
+    Refused with ``PalaceWriteLocked`` while another writer holds the lock.
+    See :func:`_rebuild_index` for the steps.
+    """
+    palace_path = palace_path or _get_palace_path()
+    if not os.path.isdir(palace_path):
+        print(f"\n  No palace found at {palace_path}")
+        return
+    from .palace import exclusive_palace_writer
+
+    with exclusive_palace_writer(palace_path, operation="repair rebuild"):
+        return _rebuild_index(palace_path, confirm_truncation_ok)
+
+
+def _rebuild_index(palace_path, confirm_truncation_ok: bool = False):
     """Rebuild the HNSW index from scratch.
 
     1. Extract all drawers via ChromaDB get()

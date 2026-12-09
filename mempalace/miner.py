@@ -878,13 +878,25 @@ def _build_drawer_metadata(
 
 
 def add_drawer(
-    collection, wing: str, room: str, content: str, source_file: str, chunk_index: int, agent: str
+    collection,
+    wing: str,
+    room: str,
+    content: str,
+    source_file: str,
+    chunk_index: int,
+    agent: str,
+    palace_path: Optional[str] = None,
 ):
     """Add one drawer to the palace.
 
     Kept for backward compatibility with external callers. In-tree the
     miner uses ``_build_drawer_metadata`` + a batched ``collection.upsert``
     to amortize the embedding model's forward-pass cost across chunks.
+
+    The write holds the exclusive palace write lock when the palace is known: pass
+    ``palace_path``, or hand in a collection from ``get_collection`` (it knows its
+    palace). A bare ``chromadb`` collection carries no palace, so it is written without
+    the lock exactly as before. Raises ``PalaceWriteLocked`` when another writer holds it.
     """
     drawer_id = f"drawer_{wing}_{room}_{hashlib.sha256((source_file + str(chunk_index)).encode()).hexdigest()[:24]}"
     try:
@@ -894,11 +906,14 @@ def add_drawer(
     metadata = _build_drawer_metadata(
         wing, room, source_file, chunk_index, agent, content, source_mtime
     )
-    collection.upsert(
-        documents=[content],
-        ids=[drawer_id],
-        metadatas=[metadata],
-    )
+    palace = palace_path or getattr(getattr(collection, "_origin", None), "palace_path", None)
+    if palace:
+        from .palace import exclusive_palace_writer
+
+        with exclusive_palace_writer(str(palace), operation="add_drawer"):
+            collection.upsert(documents=[content], ids=[drawer_id], metadatas=[metadata])
+    else:
+        collection.upsert(documents=[content], ids=[drawer_id], metadatas=[metadata])
     return True
 
 
