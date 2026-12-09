@@ -168,6 +168,12 @@ def managed_write_scope(
         return
 
     with lock_factory(identity if identity is not None else str(resolved)):
+        if identity is None:
+            # The lock factory may have just created the directory: bind the scope to the
+            # directory that now exists, so later checks compare file identity, not path text.
+            identity = _identity_of(resolved)
+            if identity is not None:
+                resolved = Path(identity.path)
         state = _ManagedWriteScope(
             authority=_MANAGED_WRITE_AUTHORITY,
             palace_path=resolved,
@@ -194,9 +200,13 @@ def _identity_of(palace_path) -> Optional[PalaceIdentity]:
 def _same_palace(
     scope: "_ManagedWriteScope", resolved: Path, identity: Optional[PalaceIdentity]
 ) -> bool:
-    """Same palace by file identity when both sides have one, else by resolved path."""
-    if identity is not None and identity.has_file_id and scope.file_id is not None:
-        return identity.file_id == scope.file_id
+    """Same palace by file identity when the scope has one, else by resolved path.
+
+    A scope bound to a file identity never falls back to path text: a locked directory that
+    is now missing, is a file, or has no file id is a different palace.
+    """
+    if scope.file_id is not None:
+        return identity is not None and identity.has_file_id and identity.file_id == scope.file_id
     return scope.palace_path == resolved
 
 

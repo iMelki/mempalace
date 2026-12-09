@@ -539,3 +539,48 @@ def test_a_write_refuses_when_the_opened_path_stops_being_a_directory(tmp_path):
         _drawer(collection)
 
     collection.upsert.assert_not_called()
+
+
+# --- managed write scope: a scope bound to a file identity never falls back to path text ---
+
+from contextlib import contextmanager  # noqa: E402
+
+from mempalace import write_receipts as _wr  # noqa: E402
+
+
+@contextmanager
+def _creating_lock(target):
+    """A stand-in lock factory that, like mine_palace_lock, creates a missing palace."""
+    path = target.path if hasattr(target, "path") else target
+    os.makedirs(path, exist_ok=True)
+    yield
+
+
+@pytest.mark.parametrize("replacement", ["deleted", "file"])
+def test_a_scope_refuses_a_locked_palace_that_is_gone_or_now_a_file(tmp_path, replacement):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    with _wr.managed_write_scope(str(palace), lock_factory=_creating_lock) as scope:
+        assert scope.file_id is not None
+        os.rmdir(palace)
+        if replacement == "file":
+            palace.write_bytes(b"not a directory")
+        with pytest.raises(_wr.ReceiptRecoveryError):
+            _wr._require_managed_write_scope(str(palace))
+        with pytest.raises(_wr.ReceiptRecoveryError):
+            with _wr.managed_write_scope(str(palace), lock_factory=_creating_lock):
+                pass
+
+
+def test_a_scope_whose_lock_created_the_palace_binds_its_file_identity(tmp_path):
+    palace = tmp_path / "new-palace"
+    with _wr.managed_write_scope(str(palace), lock_factory=_creating_lock) as scope:
+        assert palace.is_dir()
+        assert scope.file_id == capture_palace_identity(str(palace)).file_id
+        _wr._require_managed_write_scope(str(palace))  # the same directory is accepted
+        os.rmdir(palace)
+        palace.mkdir()  # a new directory at the same path
+        if capture_palace_identity(str(palace)).file_id == scope.file_id:
+            pytest.skip("the filesystem reused the file id for the new directory")
+        with pytest.raises(_wr.ReceiptRecoveryError):
+            _wr._require_managed_write_scope(str(palace))
