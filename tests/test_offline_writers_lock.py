@@ -12,7 +12,12 @@ import pytest
 
 from mempalace import cli, dedup, repair
 from mempalace.miner import add_drawer
-from mempalace.palace import MineAlreadyRunning, PalaceWriteLocked, mine_palace_lock
+from mempalace.palace import (
+    MineAlreadyRunning,
+    PalaceWriteLocked,
+    exit_75_when_write_locked,
+    mine_palace_lock,
+)
 
 
 @pytest.fixture
@@ -23,6 +28,24 @@ def held_palace(tmp_path):
     (palace / "chroma.sqlite3").write_bytes(b"fake")
     with mine_palace_lock(str(palace)):
         yield palace
+
+
+@pytest.fixture
+def free_palace(tmp_path):
+    """A palace directory nobody holds the write lock for."""
+    palace = tmp_path / "free_palace"
+    palace.mkdir()
+    (palace / "chroma.sqlite3").write_bytes(b"fake")
+    return palace
+
+
+def _lock_is_held_by_someone(palace):
+    """True when another writer (here: this probe) cannot take the palace write lock."""
+    try:
+        with mine_palace_lock(str(palace)):
+            return False
+    except MineAlreadyRunning:
+        return True
 
 
 def _mock_backend(backend_cls, collection):
@@ -51,7 +74,7 @@ def test_prune_refuses_while_the_palace_lock_is_held(backend_cls, held_palace):
     collection = MagicMock()
     backend = _mock_backend(backend_cls, collection)
 
-    with pytest.raises(MineAlreadyRunning):
+    with pytest.raises(PalaceWriteLocked):
         repair.prune_corrupt(palace_path=str(held_palace), confirm=True)
 
     _assert_nothing_written(backend, collection)
@@ -64,7 +87,7 @@ def test_rebuild_index_refuses_while_the_palace_lock_is_held(backend_cls, shutil
     collection.count.return_value = 1
     backend = _mock_backend(backend_cls, collection)
 
-    with pytest.raises(MineAlreadyRunning):
+    with pytest.raises(PalaceWriteLocked):
         repair.rebuild_index(palace_path=str(held_palace))
 
     _assert_nothing_written(backend, collection)
@@ -76,7 +99,7 @@ def test_rebuild_index_refuses_while_the_palace_lock_is_held(backend_cls, shutil
 def test_sqlite_replay_refuses_while_the_palace_lock_is_held(backend_cls, shutil_mock, held_palace):
     backend = _mock_backend(backend_cls, MagicMock())
 
-    with pytest.raises(MineAlreadyRunning):
+    with pytest.raises(PalaceWriteLocked):
         repair.repair_sqlite_replay(str(held_palace), assume_yes=True)
 
     backend_cls.assert_not_called()
@@ -89,7 +112,7 @@ def test_dedup_apply_refuses_while_the_palace_lock_is_held(backend_cls, held_pal
     collection = MagicMock()
     backend = _mock_backend(backend_cls, collection)
 
-    with pytest.raises(MineAlreadyRunning):
+    with pytest.raises(PalaceWriteLocked):
         dedup.dedup_palace(palace_path=str(held_palace), dry_run=False)
 
     backend_cls.assert_not_called()
@@ -101,7 +124,7 @@ def test_same_filename_dedup_apply_refuses_while_the_palace_lock_is_held(backend
     collection = MagicMock()
     backend = _mock_backend(backend_cls, collection)
 
-    with pytest.raises(MineAlreadyRunning):
+    with pytest.raises(PalaceWriteLocked):
         dedup.apply_same_filename_dedup(palace_path=str(held_palace), dry_run=False)
 
     backend_cls.assert_not_called()
@@ -138,6 +161,77 @@ def test_cli_repair_rebuild_refuses_before_extracting_or_deleting(
     _assert_nothing_written(backend, collection)
 
 
+class _PagedDrawers:
+    """A collection whose count is live and whose get() pages like Chroma's capped reads."""
+
+    PAGE = 2
+
+    def __init__(self, ids):
+        self.ids = list(ids)
+
+    def count(self):
+        return len(self.ids)
+
+    def get(self, limit=None, offset=0, include=None, **_kwargs):
+        page = self.ids[offset : offset + min(limit or self.PAGE, self.PAGE)]
+        return {
+            "ids": page,
+            "documents": [f"doc {i}" for i in page],
+            "metadatas": [{} for _ in page],
+        }
+
+
+@patch("mempalace.repair.check_extraction_safety", return_value=None)
+@patch("mempalace.migrate.confirm_destructive_action", return_value=True)
+@patch("mempalace.backends.chroma.ChromaBackend")
+def test_cli_repair_rebuilds_from_the_count_read_after_taking_the_lock(
+    backend_cls, _confirm, _safety, free_palace
+):
+    """A writer adds a drawer just before the lock is granted: the count read before the lock is 2.
+
+    The rebuild must open the palace and count only after the lock is held, so it extracts
+    and re-files all 3 drawers instead of the 2 that a pre-lock count would have promised.
+    """
+    import mempalace.palace as palace_module
+
+    drawers = _PagedDrawers(["d1", "d2"])
+    rebuilt = MagicMock()
+    backend = _mock_backend(backend_cls, MagicMock())
+    backend.get_collection.return_value = drawers
+    backend.create_collection.return_value = rebuilt
+    real_writer = palace_module.exclusive_palace_writer
+
+    @contextlib.contextmanager
+    def writer_lands_before_the_lock(palace_path, *, operation):
+        drawers.ids.append("d3")  # a writer finished before the lock was granted
+        with real_writer(palace_path, operation=operation):
+            yield
+
+    args = Namespace(palace=str(free_palace), mode="legacy", yes=True)
+    with patch.object(palace_module, "exclusive_palace_writer", writer_lands_before_the_lock):
+        cli.cmd_repair(args)
+
+    filed = [i for call in rebuilt.add.call_args_list for i in call.kwargs["ids"]]
+    assert filed == ["d1", "d2", "d3"]
+
+
+@patch("mempalace.repair.ChromaBackend")
+def test_offline_writer_holds_the_lock_during_the_write_and_releases_it(backend_cls, free_palace):
+    (free_palace / "corrupt_ids.txt").write_text("bad1\n")
+    collection = MagicMock()
+    collection.count.return_value = 1
+    seen_during_delete = []
+    collection.delete.side_effect = lambda **_kw: seen_during_delete.append(
+        _lock_is_held_by_someone(free_palace)
+    )
+    _mock_backend(backend_cls, collection)
+
+    repair.prune_corrupt(palace_path=str(free_palace), confirm=True)
+
+    assert seen_during_delete == [True]  # the write ran under the lock
+    assert _lock_is_held_by_someone(free_palace) is False  # and it was released afterwards
+
+
 @patch("mempalace.backends.chroma.ChromaBackend")
 def test_cli_compress_refuses_before_storing_closets(backend_cls, held_palace):
     drawers = MagicMock()
@@ -152,6 +246,7 @@ def test_cli_compress_refuses_before_storing_closets(backend_cls, held_palace):
     with pytest.raises(PalaceWriteLocked, match="compress refused"):
         cli.cmd_compress(args)
 
+    drawers.get.assert_not_called()  # refused before reading the drawers to compress
     _assert_nothing_written(backend, drawers)
 
 
@@ -174,15 +269,212 @@ def test_add_drawer_refuses_while_the_palace_lock_is_held(held_palace):
     collection = MagicMock()
     collection._origin.palace_path = str(held_palace)
 
-    with pytest.raises(MineAlreadyRunning):
+    with pytest.raises(PalaceWriteLocked):
         add_drawer(collection, "w", "r", "content", str(held_palace / "src.md"), 0, "agent")
 
     collection.upsert.assert_not_called()
 
 
-def test_add_drawer_without_a_known_palace_still_writes():
+def test_add_drawer_refuses_a_collection_with_no_verified_palace():
     collection = MagicMock(spec=["upsert"])
 
-    assert add_drawer(collection, "w", "r", "content", "src.md", 0, "agent") is True
+    with pytest.raises(ValueError, match="add_drawer refused"):
+        add_drawer(collection, "w", "r", "content", "src.md", 0, "agent")
 
-    collection.upsert.assert_called_once()
+    collection.upsert.assert_not_called()
+
+
+def test_add_drawer_refuses_a_palace_path_that_is_not_a_directory(tmp_path):
+    collection = MagicMock(spec=["upsert"])
+
+    with pytest.raises(ValueError, match="add_drawer refused"):
+        add_drawer(
+            collection, "w", "r", "content", "src.md", 0, "agent", palace_path=str(tmp_path / "x")
+        )
+
+    collection.upsert.assert_not_called()
+
+
+def test_add_drawer_writes_under_the_lock_given_an_explicit_palace(free_palace):
+    collection = MagicMock(spec=["upsert"])
+    held_during_write = []
+    collection.upsert.side_effect = lambda **_kw: held_during_write.append(
+        _lock_is_held_by_someone(free_palace)
+    )
+
+    added = add_drawer(
+        collection, "w", "r", "content", "src.md", 0, "agent", palace_path=str(free_palace)
+    )
+
+    assert added is True
+    assert held_during_write == [True]
+    assert _lock_is_held_by_someone(free_palace) is False
+
+
+@patch("mempalace.repair.ChromaBackend")
+def test_max_seq_id_repair_refuses_before_planning_or_backing_up(backend_cls, held_palace):
+    backend = _mock_backend(backend_cls, MagicMock())
+
+    with (
+        patch("mempalace.repair._detect_poisoned_max_seq_ids") as detect,
+        patch("mempalace.repair.shutil") as shutil_mock,
+    ):
+        with pytest.raises(PalaceWriteLocked, match="max-seq-id refused"):
+            repair.repair_max_seq_id(str(held_palace), assume_yes=True)
+
+    detect.assert_not_called()  # refused before the plan reads the SQLite file
+    shutil_mock.copy2.assert_not_called()  # and before the backup copy
+    _assert_nothing_written(backend)
+
+
+def test_max_seq_id_dry_run_does_not_need_the_lock(held_palace):
+    with patch("mempalace.repair._detect_poisoned_max_seq_ids", return_value=[]) as detect:
+        result = repair.repair_max_seq_id(str(held_palace), dry_run=True)
+
+    detect.assert_called_once()  # the dry run got past the lock and read the plan
+    assert result["aborted"] is False
+
+
+def test_exit_75_helper_maps_the_refusal_and_lets_other_errors_through(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        with exit_75_when_write_locked():
+            raise PalaceWriteLocked("dedup refused: test")
+    assert exit_info.value.code == 75
+    assert "dedup refused" in capsys.readouterr().err
+
+    with pytest.raises(KeyError):
+        with exit_75_when_write_locked():
+            raise KeyError("not a lock problem")
+
+
+@pytest.mark.parametrize(
+    ("module", "argv"),
+    [
+        ("mempalace.repair", ["prune", "--confirm"]),
+        ("mempalace.dedup", ["--apply"]),
+        ("mempalace.dedup", ["--same-filename-cleanup", "--apply-same-filename"]),
+    ],
+)
+def test_standalone_entry_points_exit_75_when_the_palace_is_locked(
+    module, argv, held_palace, monkeypatch
+):
+    import runpy
+
+    (held_palace / "corrupt_ids.txt").write_text("bad1\n")
+    monkeypatch.setattr("sys.argv", [module, "--palace", str(held_palace), *argv])
+
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_module(module, run_name="__main__")
+
+    assert exit_info.value.code == 75
+
+
+# --- real backend, no mocks: a held lock keeps every offline writer from touching the palace ---
+
+
+@pytest.fixture
+def real_palace_held(tmp_path):
+    """A small real Chroma palace (real backend) whose write lock is held for the test."""
+    from mempalace.backends.chroma import ChromaBackend
+
+    palace = tmp_path / "real_palace"
+    palace.mkdir()
+    backend = ChromaBackend()
+    col = backend.create_collection(str(palace), "mempalace_drawers")
+    meta = {"wing": "w", "room": "r", "source_file": "a.md"}
+    col.add(documents=["alpha beta", "gamma delta"], ids=["a", "b"], metadatas=[meta, dict(meta)])
+    (palace / "corrupt_ids.txt").write_text("a\n")
+    del col
+    backend.close()
+    with mine_palace_lock(str(palace)):
+        yield palace
+
+
+def _snapshot(palace):
+    import hashlib
+    import os
+
+    state = {}
+    for root, _dirs, names in os.walk(palace):
+        for name in names:
+            path = os.path.join(root, name)
+            info = os.stat(path)
+            with open(path, "rb") as handle:
+                digest = hashlib.sha256(handle.read()).hexdigest()
+            state[os.path.relpath(path, palace)] = (digest, info.st_size, info.st_mtime_ns)
+    return state
+
+
+def _writer_calls(palace):
+    path = str(palace)
+    ns = lambda **kw: Namespace(palace=path, yes=True, **kw)  # noqa: E731
+    return {
+        "repair-legacy": lambda: cli.cmd_repair(ns(mode="legacy")),
+        "repair-max-seq-id": lambda: cli.cmd_repair(
+            ns(mode="max-seq-id", segment=None, from_sidecar=None, backup=True, dry_run=False)
+        ),
+        "repair-sqlite-replay": lambda: cli.cmd_repair(ns(mode="sqlite-replay")),
+        "compress": lambda: cli.cmd_compress(
+            Namespace(palace=path, config=None, wing=None, dry_run=False)
+        ),
+        "prune": lambda: repair.prune_corrupt(palace_path=path, confirm=True),
+        "rebuild": lambda: repair.rebuild_index(palace_path=path),
+        "dedup": lambda: dedup.dedup_palace(palace_path=path, dry_run=False),
+        "dedup-same-filename": lambda: dedup.apply_same_filename_dedup(
+            palace_path=path, dry_run=False
+        ),
+        "add_drawer": lambda: add_drawer(
+            MagicMock(), "w", "r", "content", "src.md", 0, "agent", palace_path=path
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "writer",
+    [
+        "repair-legacy",
+        "repair-max-seq-id",
+        "repair-sqlite-replay",
+        "compress",
+        "prune",
+        "rebuild",
+        "dedup",
+        "dedup-same-filename",
+        "add_drawer",
+    ],
+)
+def test_real_backend_writer_is_refused_without_opening_or_changing_the_palace(
+    writer, real_palace_held, monkeypatch
+):
+    import chromadb
+
+    from mempalace.backends.chroma import ChromaBackend
+
+    opened = []
+    for name in (
+        "get_collection",
+        "get_or_create_collection",
+        "create_collection",
+        "delete_collection",
+    ):
+        original = getattr(ChromaBackend, name)
+
+        def spy(self, *args, _name=name, _original=original, **kwargs):
+            opened.append(_name)
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(ChromaBackend, name, spy)
+    real_client = chromadb.PersistentClient
+
+    def client_spy(*args, **kwargs):
+        opened.append("PersistentClient")
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(chromadb, "PersistentClient", client_spy)
+    before = _snapshot(real_palace_held)
+
+    with pytest.raises(PalaceWriteLocked):
+        _writer_calls(real_palace_held)[writer]()
+
+    assert opened == []  # refused before any open that could repair or quarantine files
+    assert _snapshot(real_palace_held) == before  # hash, size and mtime of every file unchanged

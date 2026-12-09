@@ -611,6 +611,7 @@ def test_add_drawer_stamps_normalize_version(tmp_path, test_embedding_function):
             source_file=str(tmp_path / "src.md"),
             chunk_index=0,
             agent="unit",
+            palace_path=str(palace_path),
         )
         assert added is True
         stored = col.get(limit=1)

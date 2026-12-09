@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import sys
 import time
 
 from .backends.chroma import ChromaBackend
@@ -566,6 +567,21 @@ def exclusive_palace_writer(palace_path: str, *, operation: str):
         ) from exc
     with stack:
         yield
+
+
+#: Exit status for a command refused because another writer holds the palace lock
+#: (``EX_TEMPFAIL``: try again later).
+WRITE_LOCKED_EXIT_CODE = 75
+
+
+@contextlib.contextmanager
+def exit_75_when_write_locked():
+    """Turn a :class:`PalaceWriteLocked` refusal into a one-line stderr message and exit 75."""
+    try:
+        yield
+    except PalaceWriteLocked as exc:
+        print(f"  {exc}", file=sys.stderr)
+        sys.exit(WRITE_LOCKED_EXIT_CODE)
 
 
 def writes_under_palace_lock(operation: str, default_palace_path=None):

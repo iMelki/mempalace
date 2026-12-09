@@ -1029,40 +1029,43 @@ def cmd_repair(args):
     print(f"{'=' * 55}\n")
     print(f"  Palace: {palace_path}")
 
-    from .backends.chroma import ChromaBackend
-
-    backend = ChromaBackend()
-
-    # Try to read existing drawers
-    try:
-        col = backend.get_collection(palace_path, "mempalace_drawers")
-        total = col.count()
-        print(f"  Drawers found: {total}")
-    except Exception as e:
-        print(f"  Error reading palace: {e}")
-        print("  Cannot recover — palace may need to be re-mined from source files.")
-        return
-
-    if total == 0:
-        print("  Nothing to repair.")
-        return
-
-    if not confirm_destructive_action(
-        "Repair", palace_path, assume_yes=getattr(args, "yes", False)
-    ):
-        return
-
+    # Opening the palace can repair SQLite or quarantine index files, so the write lock is
+    # taken before the first open. The handle and the count the rebuild uses are read under it.
     from .palace import exclusive_palace_writer
 
     with exclusive_palace_writer(palace_path, operation="repair"):
+        from .backends.chroma import ChromaBackend
+
+        backend = ChromaBackend()
+
+        # Try to read existing drawers
+        try:
+            col = backend.get_collection(palace_path, "mempalace_drawers")
+            total = col.count()
+            print(f"  Drawers found: {total}")
+        except Exception as e:
+            print(f"  Error reading palace: {e}")
+            print("  Cannot recover — palace may need to be re-mined from source files.")
+            return
+
+        if total == 0:
+            print("  Nothing to repair.")
+            return
+
+        if not confirm_destructive_action(
+            "Repair", palace_path, assume_yes=getattr(args, "yes", False)
+        ):
+            return
+
         _rebuild_palace_from_extraction(args, backend, col, total, palace_path)
 
 
 def _rebuild_palace_from_extraction(args, backend, col, total, palace_path):
     """Extract every drawer, back the palace up, and rebuild the collection.
 
-    Runs under the exclusive palace write lock: a writer that added rows between the
-    extraction and the rebuild would otherwise lose them.
+    The caller holds the exclusive palace write lock and read ``col`` and ``total``
+    under it: a writer that added rows between the extraction and the rebuild would
+    otherwise lose them.
     """
     import shutil
     from .migrate import contains_palace_database
@@ -1171,10 +1174,20 @@ def cmd_mcp(args):
 
 def cmd_compress(args):
     """Compress drawers in a wing using AAAK Dialect."""
-    from .backends.chroma import ChromaBackend
-    from .dialect import Dialect
+    from .palace import exclusive_palace_writer
 
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
+    if args.dry_run:
+        return _compress_drawers(args, palace_path)
+    # A live compress writes the closets collection, and even opening the palace can
+    # repair SQLite or quarantine index files, so the write lock comes before the first open.
+    with exclusive_palace_writer(palace_path, operation="compress"):
+        return _compress_drawers(args, palace_path)
+
+
+def _compress_drawers(args, palace_path):
+    from .backends.chroma import ChromaBackend
+    from .dialect import Dialect
 
     # Load dialect (with optional entity config)
     config_path = args.config
@@ -1267,25 +1280,20 @@ def cmd_compress(args):
 
     # Store compressed versions (unless dry-run)
     if not args.dry_run:
-        from .palace import PalaceWriteLocked, exclusive_palace_writer
-
         try:
-            with exclusive_palace_writer(palace_path, operation="compress"):
-                comp_col = backend.get_or_create_collection(palace_path, "mempalace_closets")
-                for doc_id, compressed, meta, stats in compressed_entries:
-                    comp_meta = dict(meta)
-                    comp_meta["compression_ratio"] = round(stats["size_ratio"], 1)
-                    comp_meta["original_tokens"] = stats["original_tokens_est"]
-                    comp_col.upsert(
-                        ids=[doc_id],
-                        documents=[compressed],
-                        metadatas=[comp_meta],
-                    )
+            comp_col = backend.get_or_create_collection(palace_path, "mempalace_closets")
+            for doc_id, compressed, meta, stats in compressed_entries:
+                comp_meta = dict(meta)
+                comp_meta["compression_ratio"] = round(stats["size_ratio"], 1)
+                comp_meta["original_tokens"] = stats["original_tokens_est"]
+                comp_col.upsert(
+                    ids=[doc_id],
+                    documents=[compressed],
+                    metadatas=[comp_meta],
+                )
             print(
                 f"  Stored {len(compressed_entries)} compressed drawers in 'mempalace_closets' collection."
             )
-        except PalaceWriteLocked:
-            raise
         except Exception as e:
             print(f"  Error storing compressed drawers: {e}")
             sys.exit(1)
@@ -1856,13 +1864,10 @@ def main():
         "variants": cmd_variants,
         "exclusions": cmd_exclusions,
     }
-    from .palace import PalaceWriteLocked
+    from .palace import exit_75_when_write_locked
 
-    try:
+    with exit_75_when_write_locked():
         dispatch[args.command](args)
-    except PalaceWriteLocked as exc:
-        print(f"  {exc}", file=sys.stderr)
-        sys.exit(75)
 
 
 if __name__ == "__main__":

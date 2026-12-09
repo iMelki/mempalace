@@ -893,11 +893,18 @@ def add_drawer(
     miner uses ``_build_drawer_metadata`` + a batched ``collection.upsert``
     to amortize the embedding model's forward-pass cost across chunks.
 
-    The write holds the exclusive palace write lock when the palace is known: pass
+    The write holds the exclusive palace write lock and needs a verified palace: pass
     ``palace_path``, or hand in a collection from ``get_collection`` (it knows its
-    palace). A bare ``chromadb`` collection carries no palace, so it is written without
-    the lock exactly as before. Raises ``PalaceWriteLocked`` when another writer holds it.
+    palace). A bare ``chromadb`` collection carries no palace, so it is refused with
+    ``ValueError`` rather than written without the lock. Raises ``PalaceWriteLocked``
+    when another writer holds the lock.
     """
+    palace = palace_path or getattr(getattr(collection, "_origin", None), "palace_path", None)
+    if not palace or not os.path.isdir(str(palace)):
+        raise ValueError(
+            "add_drawer refused: no existing palace directory to lock. Pass palace_path=... "
+            "or a collection returned by get_collection()."
+        )
     drawer_id = f"drawer_{wing}_{room}_{hashlib.sha256((source_file + str(chunk_index)).encode()).hexdigest()[:24]}"
     try:
         source_mtime = os.path.getmtime(source_file)
@@ -906,13 +913,9 @@ def add_drawer(
     metadata = _build_drawer_metadata(
         wing, room, source_file, chunk_index, agent, content, source_mtime
     )
-    palace = palace_path or getattr(getattr(collection, "_origin", None), "palace_path", None)
-    if palace:
-        from .palace import exclusive_palace_writer
+    from .palace import exclusive_palace_writer
 
-        with exclusive_palace_writer(str(palace), operation="add_drawer"):
-            collection.upsert(documents=[content], ids=[drawer_id], metadatas=[metadata])
-    else:
+    with exclusive_palace_writer(str(palace), operation="add_drawer"):
         collection.upsert(documents=[content], ids=[drawer_id], metadatas=[metadata])
     return True
 
