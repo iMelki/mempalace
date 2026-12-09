@@ -119,18 +119,19 @@ def test_content_changed_between_validation_and_delete_is_not_deleted(tmp_path, 
     store, collection, source_locator, baseline, snapshot, recovery_path = _legacy_source(
         tmp_path, "legacy"
     )
-    original_load = write_receipts_module._load_rewrite_recovery
+    original_delete_rows = write_receipts_module._delete_validated_collection_rows
     swapped = []
 
-    def load_then_swap_content(*args, **kwargs):
-        recovery = original_load(*args, **kwargs)
-        if not swapped:  # the row changes after validation, before the per-row read
-            swapped.append(True)
-            document, metadata = collection.rows["baseline-row"]
-            collection.rows["baseline-row"] = ("replaced by a direct writer", metadata)
-        return recovery
+    def swap_content_then_delete(*args, **kwargs):
+        # Validation is done; a direct writer now changes the row before the per-row read.
+        swapped.append(True)
+        _document, metadata = collection.rows["baseline-row"]
+        collection.rows["baseline-row"] = ("replaced by a direct writer", metadata)
+        return original_delete_rows(*args, **kwargs)
 
-    monkeypatch.setattr(write_receipts_module, "_load_rewrite_recovery", load_then_swap_content)
+    monkeypatch.setattr(
+        write_receipts_module, "_delete_validated_collection_rows", swap_content_then_delete
+    )
 
     with pytest.raises(ReceiptRecoveryError, match="changed before conditional deletion"):
         _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
