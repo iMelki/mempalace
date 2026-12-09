@@ -5,7 +5,12 @@ from __future__ import annotations
 from mempalace import miner, palace
 from mempalace.backends import chroma as chroma_module
 from mempalace.backends.chroma import ChromaBackend
-from mempalace.palace_identity import palace_key
+from mempalace.palace_identity import capture_palace_identity
+
+
+def palace_key(path):
+    """The key the backend files a palace under: its directory's file identity."""
+    return capture_palace_identity(path, create=True).key
 
 
 class _CloseSpy:

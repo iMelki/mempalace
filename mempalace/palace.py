@@ -14,7 +14,7 @@ import sys
 import time
 
 from .backends.chroma import ChromaBackend
-from .palace_identity import PalaceIdentity, resolve_palace_path
+from .palace_identity import PalaceIdentity, capture_palace_identity, lock_digest
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -476,24 +476,31 @@ def mine_palace_lock(palace_path):
     which (combined with chromadb's multi-threaded ParallelFor) can
     corrupt the HNSW graph and produce sparse link_lists.bin blowups.
 
-    The lock file is keyed by sha256(palace_path) so mines against
-    *different* palaces can still run in parallel — we only serialize
-    writes into the same palace, which is the correctness boundary.
+    The lock file is keyed by the palace directory's file identity,
+    ``(st_dev, st_ino)``, so mines against *different* palaces can still run
+    in parallel; we only serialize writes into the same palace, which is the
+    correctness boundary.
 
-    The key is derived from a fully normalized form of the path:
-    `realpath` resolves symlinks and `..` segments, and `normcase` folds
-    case on Windows (which has a case-insensitive filesystem). Without
-    normcase, `C:\\Palace` and `c:\\palace` would hash to different keys
-    on Windows and let two concurrent mines touch the same on-disk palace.
+    A path string is not a safe key: `normcase` follows the operating system,
+    not the volume, so it would merge two directories that differ only in case
+    on a case-sensitive Windows directory and split one directory on a
+    case-insensitive POSIX volume. Every spelling of one directory (relative,
+    absolute, a symlink or junction, a case variant on a case-insensitive
+    volume) has one file identity, so they all contend for one lock.
+
+    A filesystem that reports no inode (``st_ino == 0``) cannot prove which
+    directory it is, so a writer is refused there with ``PalaceIdentityError``.
+    A path that does not exist yet is created first: the lock must name a
+    directory.
 
     Non-blocking: if another `mine` is already writing to this palace,
     raise MineAlreadyRunning so the caller can exit cleanly instead of
     piling up as a waiting worker.
 
-    ``palace_path`` is a path string (resolved once, here) or the :class:`PalaceIdentity`
-    a collection was opened on. An identity is never re-resolved: once the lock is held it
-    is verified, and the lock is refused with ``PalaceIdentityError`` if the directory is
-    no longer the one that was opened.
+    ``palace_path`` is a path string (resolved once, here, into an identity) or the
+    :class:`PalaceIdentity` a collection was opened on. An identity is never re-resolved:
+    once the lock is held it is verified, and the lock is refused with
+    ``PalaceIdentityError`` if the directory is no longer the one that was opened.
 
     Its lock-path sentinel persists for the same reason as ``mine_lock``:
     deleting a path while another process may still have the previous file
@@ -504,12 +511,11 @@ def mine_palace_lock(palace_path):
     os.makedirs(lock_dir, exist_ok=True)
     if isinstance(palace_path, PalaceIdentity):
         identity = palace_path
-        resolved, lock_key_source = identity.path, identity.key
     else:
-        identity = None
-        resolved = resolve_palace_path(palace_path)
-        lock_key_source = os.path.normcase(resolved)
-    palace_key = hashlib.sha256(lock_key_source.encode()).hexdigest()[:16]
+        identity = capture_palace_identity(palace_path, create=True)
+    identity.require_file_id()  # refuse before any lock file exists
+    resolved = identity.path
+    palace_key = lock_digest(identity.key)
     lock_path = os.path.join(lock_dir, f"mine_palace_{palace_key}.lock")
 
     lf = open(lock_path, "w")
@@ -535,8 +541,7 @@ def mine_palace_lock(palace_path):
                 raise MineAlreadyRunning(
                     f"another `mempalace mine` is already running against {resolved}"
                 ) from exc
-        if identity is not None:
-            identity.verify()  # hold the lock first, then refuse if the directory moved
+        identity.verify(for_write=True)  # hold the lock first, then refuse if the directory moved
         yield
     finally:
         if acquired:

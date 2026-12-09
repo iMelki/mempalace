@@ -38,7 +38,7 @@ from .mine_exclusions import (
     load_variant_settings,
     read_project_config,
 )
-from .palace_identity import PalaceIdentity, palace_key
+from .palace_identity import PalaceIdentity, capture_palace_identity
 from .receipt_verifier import ReceiptVerificationError, verify_receipt
 from .mine_progress import (
     MineManifestDrift,
@@ -878,6 +878,14 @@ def _build_drawer_metadata(
     return metadata
 
 
+def _names_the_palace(palace_path, identity: PalaceIdentity) -> bool:
+    """True when ``palace_path`` is a spelling of the directory ``identity`` was captured on."""
+    try:
+        return capture_palace_identity(palace_path).key == identity.key
+    except OSError:
+        return False
+
+
 def add_drawer(
     collection,
     wing: str,
@@ -898,7 +906,8 @@ def add_drawer(
     from: a collection returned by ``get_collection`` carries the palace identity captured
     when it was opened (its origin). The lock is bound to that identity, which is verified
     and never resolved again. ``palace_path`` is optional and only a cross-check: when
-    given it must resolve to the same palace, or the call is refused with ``ValueError``.
+    given it must name the same directory (same file identity), or the call is refused
+    with ``ValueError``.
     A collection whose origin cannot be verified (a bare ``chromadb`` collection, or a
     directory that is no longer the one the collection was opened on) is refused too
     (``PalaceIdentityError``), never written unlocked.
@@ -910,8 +919,10 @@ def add_drawer(
             "add_drawer refused: the collection has no verifiable palace origin. Pass a "
             "collection returned by get_collection()."
         )
-    identity.verify()  # refuse before reading or embedding anything for a moved palace
-    if palace_path is not None and palace_key(palace_path) != identity.key:
+    # Refuse before reading or embedding anything for a moved palace, and on a filesystem
+    # with no inode, where a writer cannot prove it keeps the directory it opened.
+    identity.verify(for_write=True)
+    if palace_path is not None and not _names_the_palace(palace_path, identity):
         raise ValueError(
             "add_drawer refused: palace_path does not match the palace the collection "
             "belongs to, so the lock would not cover the write."

@@ -16,7 +16,7 @@ from test_offline_writers_lock import _lock_is_held_by_someone, _snapshot
 from mempalace.backends.chroma import ChromaBackend
 from mempalace.miner import add_drawer
 from mempalace.palace import exclusive_palace_writer, mine_palace_lock
-from mempalace.palace_identity import PalaceIdentityError, capture_palace_identity, palace_key
+from mempalace.palace_identity import PalaceIdentityError, capture_palace_identity
 
 
 @pytest.fixture
@@ -36,7 +36,7 @@ def locked_paths(monkeypatch):
 
     def recording_writer(palace, *, operation):
         # add_drawer hands the writer the verified identity; its key is what locks are named by.
-        seen.append(getattr(palace, "key", None) or os.path.normcase(os.path.realpath(palace)))
+        seen.append(getattr(palace, "key", None) or capture_palace_identity(palace).key)
         return real_writer(palace, operation=operation)
 
     monkeypatch.setattr(palace_module, "exclusive_palace_writer", recording_writer)
@@ -100,7 +100,7 @@ def test_relative_open_then_chdir_still_locks_and_writes_the_original_palace(
 
     assert _drawer(collection) is True
 
-    assert locked_paths == [os.path.normcase(os.path.realpath(original))]
+    assert locked_paths == [_key_of(original)]
     assert collection.count() == 1  # written through the handle opened on the original palace
     assert os.listdir(elsewhere) == []  # nothing was created under the new working directory
     assert not (elsewhere / "palace").exists()
@@ -128,7 +128,7 @@ def test_retargeting_a_link_after_open_does_not_move_the_lock_or_the_write(
 
         assert _drawer(collection) is True
 
-        assert locked_paths == [os.path.normcase(os.path.realpath(palace_a))]
+        assert locked_paths == [_key_of(palace_a)]
         assert collection.count() == 1  # the drawer is in palace A
         assert backend.get_collection(str(palace_a), "mempalace_drawers").count() == 1
         assert _snapshot(palace_b) == before_b  # palace B was not touched
@@ -189,6 +189,10 @@ def _two_palaces(tmp_path):
     return palace_a, palace_b
 
 
+def _key_of(palace):
+    return capture_palace_identity(palace).key
+
+
 def test_the_identity_is_captured_once_and_carried_on_the_origin(backend, tmp_path):
     palace = tmp_path / "palace"
 
@@ -196,7 +200,8 @@ def test_the_identity_is_captured_once_and_carried_on_the_origin(backend, tmp_pa
 
     identity = collection._origin.identity
     assert identity.path == os.path.realpath(palace)
-    assert identity.key == palace_key(palace) == os.path.normcase(identity.path)
+    info = os.stat(palace)
+    assert identity.key == (info.st_dev, info.st_ino)  # the directory's file identity
     assert list(backend._clients) == [identity.key]  # the cache keys on the same identity
     assert list(backend._handles) == [identity.key]
     assert identity.verify() is identity
@@ -209,7 +214,7 @@ def test_write_refuses_when_the_opened_path_now_resolves_to_another_palace(tmp_p
     try:
         before = (_snapshot(moved), _snapshot(palace_b))
 
-        with pytest.raises(PalaceIdentityError, match="no longer resolves to the directory"):
+        with pytest.raises(PalaceIdentityError, match="no longer the directory that was opened"):
             _drawer(collection)
 
         collection.upsert.assert_not_called()
@@ -228,7 +233,7 @@ def test_write_refuses_when_the_opened_path_is_replaced_by_another_directory(tmp
     (palace_a / "chroma.sqlite3").write_bytes(b"impostor")
     before = (_snapshot(moved), _snapshot(palace_a))
 
-    with pytest.raises(PalaceIdentityError, match="no longer the same directory"):
+    with pytest.raises(PalaceIdentityError, match="no longer the directory that was opened"):
         _drawer(collection)
 
     collection.upsert.assert_not_called()
@@ -296,7 +301,7 @@ def test_real_collection_write_refuses_after_the_opened_path_is_retargeted(
     try:
         before = (_snapshot(moved), _snapshot(palace_b))
 
-        with pytest.raises(PalaceIdentityError, match="no longer resolves to the directory"):
+        with pytest.raises(PalaceIdentityError, match="no longer the directory that was opened"):
             _drawer(collection)
 
         assert writes == []  # nothing reached either palace
@@ -324,21 +329,213 @@ def test_reopen_refuses_after_the_opened_path_is_retargeted(backend, tmp_path):
         _restore(palace_a, moved)
 
 
-@pytest.mark.skipif(
-    os.path.normcase("A") == "A",
-    reason="case-sensitive path semantics: casing is part of the identity here",
-)
 def test_both_casings_of_a_not_yet_existing_palace_map_to_one_identity_key(backend, tmp_path):
     lower = tmp_path / "newpalace"
     upper = str(tmp_path / "NEWPALACE")
     assert not lower.exists()
-    assert palace_key(lower) == palace_key(upper)  # even before the directory exists
 
     first = backend.get_collection(str(lower), "mempalace_drawers", create=True)
+    if not os.path.isdir(upper):
+        pytest.skip("this volume is case-sensitive: the other casing is a different directory")
     second = backend.get_collection(upper, "mempalace_drawers", create=True)
 
-    assert first._origin.identity.key == second._origin.identity.key == palace_key(upper)
+    assert first._origin.identity.key == second._origin.identity.key
     assert list(backend._clients) == [first._origin.identity.key]  # one cache entry
     assert list(backend._handles) == [first._origin.identity.key]  # one handle registry entry
     assert _drawer(first, palace_path=upper) is True  # the cross-check agrees on the casing
     assert second.count() == 1
+
+
+# ---------------------------------------------------------------------------
+# The key is the directory's file identity, not a path string
+# ---------------------------------------------------------------------------
+
+
+class _FakeClient:
+    def __init__(self):
+        self.closed = False
+
+    def get_collection(self, name, **_kwargs):
+        return _FakeCollection()
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeCollection:
+    pass
+
+
+@pytest.fixture
+def fake_chroma(monkeypatch):
+    """Replace ChromaDB with fakes that hold no files, so a palace directory can be replaced
+    while a client is live (Windows refuses that with a real database open)."""
+    import mempalace.backends.chroma as chroma_module
+
+    clients = []
+
+    def build(**_kwargs):
+        clients.append(_FakeClient())
+        return clients[-1]
+
+    monkeypatch.setattr(chroma_module.chromadb, "PersistentClient", build)
+    monkeypatch.setattr(ChromaBackend, "_prepare_palace_for_open", staticmethod(lambda _p: None))
+    monkeypatch.setattr(ChromaBackend, "_resolve_embedding_function", staticmethod(lambda: None))
+    monkeypatch.setattr(chroma_module, "_pin_hnsw_threads", lambda _collection: None)
+    return clients
+
+
+def _fake_palace(path):
+    path.mkdir()
+    (path / "chroma.sqlite3").write_bytes(b"")  # a database file, so the stored client is kept
+    return path
+
+
+def test_replacing_the_directory_refuses_old_handles_and_isolates_the_new_open(
+    backend, tmp_path, fake_chroma
+):
+    palace = _fake_palace(tmp_path / "palace")
+    old = backend.get_collection(str(palace), "drawers")
+    old_identity = old._origin.identity
+    old_client = fake_chroma[0]
+    old_view = old._collection
+    os.rename(palace, tmp_path / "palace_replaced")  # the old directory goes away ...
+    _fake_palace(palace)  # ... and another one takes its path
+
+    new = backend.get_collection(str(palace), "drawers")  # a fresh open of the same path
+
+    new_identity = new._origin.identity
+    new_client = fake_chroma[1]
+    assert new_identity.key != old_identity.key  # a different directory, a different key
+    assert set(backend._clients) == {old_identity.key, new_identity.key}
+    assert set(backend._handles) == {old_identity.key, new_identity.key}
+
+    # The old handle is refused on every reopen route and is never rebound.
+    with pytest.raises(PalaceIdentityError, match="no longer the directory that was opened"):
+        old._reopen_palace_view()
+    with pytest.raises(PalaceIdentityError, match="no longer the directory that was opened"):
+        backend.reopen_palace_view(old_identity)
+    assert old._collection is old_view
+    assert not new_client.closed and not old_client.closed  # the refusals closed nothing
+
+    # Reopening the new directory rebinds only its own handles and closes only its client.
+    new_view = new._collection
+    assert backend.reopen_palace_view(new_identity) is True
+    assert new._collection is not new_view
+    assert old._collection is old_view
+    assert new_client.closed and not old_client.closed
+
+    # A stale identity can only close the client opened for its own directory.
+    reopened = backend._clients[new_identity.key]
+    backend.close_palace(old_identity)
+    assert old_client.closed
+    assert backend._clients == {new_identity.key: reopened} and not reopened.closed
+
+
+def test_every_spelling_of_one_directory_shares_one_key_and_one_client(
+    backend, tmp_path, fake_chroma, monkeypatch
+):
+    palace = _fake_palace(tmp_path / "Palace")
+    spellings = [
+        str(palace),
+        str(tmp_path / "Palace" / ".." / "Palace"),
+        "Palace",  # relative to the working directory
+    ]
+    alias = tmp_path / "alias"
+    if _make_dir_link(alias, palace) is not None:
+        spellings.append(str(alias))  # a symlink or junction
+    if os.path.isdir(str(tmp_path / "PALACE")):
+        spellings.append(str(tmp_path / "PALACE"))  # a case-insensitive volume
+    monkeypatch.chdir(tmp_path)
+    try:
+        collections = [backend.get_collection(spelling, "drawers") for spelling in spellings]
+
+        keys = {collection._origin.identity.key for collection in collections}
+        assert len(keys) == 1
+        assert len(fake_chroma) == 1  # one client served every spelling
+        assert list(backend._handles) == list(keys)
+    finally:
+        if os.path.lexists(alias):
+            _remove_dir_link(alias)
+
+
+def test_two_case_variant_directories_on_a_case_sensitive_volume_get_different_keys(
+    backend, tmp_path, fake_chroma
+):
+    upper = tmp_path / "Palace"
+    upper.mkdir()
+    lower = tmp_path / "palace"
+    try:
+        lower.mkdir()
+    except FileExistsError:
+        pytest.skip("this volume is case-insensitive: it cannot host both directories")
+    if len({entry for entry in os.listdir(tmp_path) if entry.lower() == "palace"}) != 2:
+        pytest.skip("this volume is case-insensitive: it cannot host both directories")
+
+    first = backend.get_collection(str(upper), "drawers")
+    second = backend.get_collection(str(lower), "drawers")
+
+    assert first._origin.identity.key != second._origin.identity.key
+    assert len(fake_chroma) == 2  # each directory has its own client ...
+    with mine_palace_lock(upper):  # ... and its own write lock
+        with mine_palace_lock(lower):
+            pass
+
+
+def _stat_without_inode_for(monkeypatch, directory):
+    """Make ``os.stat`` report st_ino == 0 for one directory, as FAT/exFAT and some mounts do."""
+    real_stat = os.stat
+    target = os.path.normcase(os.path.realpath(directory))
+
+    def stat(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        if isinstance(path, (str, os.PathLike)) and os.path.normcase(os.fspath(path)) == target:
+            fields = list(info)
+            fields[1] = 0  # st_ino
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(os, "stat", stat)
+
+
+def test_a_write_without_an_inode_is_refused_but_reads_open(
+    backend, tmp_path, fake_chroma, monkeypatch
+):
+    palace = _fake_palace(tmp_path / "palace")
+    _stat_without_inode_for(monkeypatch, palace)
+
+    collection = backend.get_collection(str(palace), "drawers")  # reads may proceed
+    assert collection._origin.identity.has_file_id is False
+    collection.upsert = MagicMock()
+
+    with pytest.raises(PalaceIdentityError, match="no stable file identity"):
+        _drawer(collection)
+    with pytest.raises(PalaceIdentityError, match="no stable file identity"):
+        with mine_palace_lock(str(palace)):
+            pytest.fail("a write lock was granted without a file identity")
+
+    collection.upsert.assert_not_called()
+
+
+def test_a_write_refuses_when_the_inode_disappears_after_open(tmp_path, monkeypatch):
+    palace = _fake_palace(tmp_path / "palace")
+    collection = _fake_collection_on(palace)  # captured with a real inode
+    _stat_without_inode_for(monkeypatch, palace)
+
+    with pytest.raises(PalaceIdentityError, match="no longer the directory that was opened"):
+        _drawer(collection)
+
+    collection.upsert.assert_not_called()
+
+
+def test_a_write_refuses_when_the_opened_path_stops_being_a_directory(tmp_path):
+    palace = _fake_palace(tmp_path / "palace")
+    collection = _fake_collection_on(palace)
+    os.remove(palace / "chroma.sqlite3")
+    os.rmdir(palace)
+    palace.write_bytes(b"not a directory")  # a file now sits where the palace was
+
+    with pytest.raises(PalaceIdentityError, match="no longer a directory"):
+        _drawer(collection)
+
+    collection.upsert.assert_not_called()

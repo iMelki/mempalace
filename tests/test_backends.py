@@ -6,7 +6,7 @@ from typing import Optional
 import chromadb
 import pytest
 
-from mempalace.palace_identity import palace_key
+from mempalace.palace_identity import capture_palace_identity
 from mempalace.backends import (
     EmbeddingVisibilityError,
     GetResult,
@@ -260,6 +260,11 @@ def test_query_empty_preserves_embeddings_outer_shape_when_requested():
 
     not_requested = collection.query(query_texts=["q1", "q2"], include=["documents"])
     assert not_requested.embeddings is None
+
+
+def palace_key(path):
+    """The key the backend files a palace under: its directory's file identity."""
+    return capture_palace_identity(path, create=True).key
 
 
 def test_chroma_cache_invalidates_when_db_file_missing(tmp_path):
