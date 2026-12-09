@@ -6,6 +6,8 @@ exception chain, never into the receipt.
 
 import copy
 import json
+import sys
+import traceback
 
 import pytest
 
@@ -16,12 +18,28 @@ from test_write_receipts import (
 )
 
 import mempalace.miner as miner_module
-from mempalace.miner import process_file
-from mempalace.write_receipts import ReceiptError
+from mempalace.miner import ROLLBACK_FAILED_DIAGNOSTIC_ID, process_file
+from mempalace.write_receipts import ReceiptError, sha256_text
 
 
-def _purge_then_rollback_failure(tmp_path, monkeypatch):
-    """Rewrite a source after a direct writer adds a row, so purge and rollback both refuse."""
+class _BrokenStream:
+    """A stderr whose write and flush both fail, like a closed pipe."""
+
+    def write(self, _text):
+        raise OSError("stderr is closed")
+
+    def flush(self):
+        raise OSError("stderr is closed")
+
+
+def _purge_then_rollback_failure(
+    tmp_path, monkeypatch, *, rollback_message=None, broken_stderr=False
+):
+    """Rewrite a source after a direct writer adds a row, so purge and rollback both refuse.
+
+    ``rollback_message`` swaps the rollback failure for one with that text, and
+    ``broken_stderr`` makes the stderr line unwritable.
+    """
     project = tmp_path / "project"
     project.mkdir()
     source = project / "chain.md"
@@ -58,6 +76,10 @@ def _purge_then_rollback_failure(tmp_path, monkeypatch):
     original_rollback = miner_module.rollback_managed_source_rows
 
     def recording_rollback(*args, **rollback_kwargs):
+        if rollback_message is not None:
+            failure = RuntimeError(rollback_message)
+            seen_rollback_failures.append(failure)
+            raise failure
         try:
             return original_rollback(*args, **rollback_kwargs)
         except Exception as exc:
@@ -65,6 +87,8 @@ def _purge_then_rollback_failure(tmp_path, monkeypatch):
             raise
 
     monkeypatch.setattr(miner_module, "rollback_managed_source_rows", recording_rollback)
+    if broken_stderr:
+        monkeypatch.setattr(sys, "stderr", _BrokenStream())
     with pytest.raises(ReceiptError, match="rollback failed") as excinfo:
         process_file(receipt_run=second_run, **kwargs)
     return store, excinfo.value, seen_rollback_failures[0]
@@ -81,7 +105,10 @@ def test_both_failure_types_reach_stderr_and_the_fail_record_without_message_tex
 ):
     store, error, rollback = _purge_then_rollback_failure(tmp_path, monkeypatch)
 
-    purge = error.__cause__
+    # Traceback chain: purge failure -> rollback failure -> the wrapper that is raised.
+    assert error.__cause__ is rollback
+    purge = rollback.__cause__
+    assert purge is not None
     purge_type = f"{type(purge).__module__}.{type(purge).__qualname__}"
     rollback_type = f"{type(rollback).__module__}.{type(rollback).__qualname__}"
     purge_text, rollback_text = str(purge), str(rollback)
@@ -109,3 +136,43 @@ def test_both_failure_types_reach_stderr_and_the_fail_record_without_message_tex
         "shared_message_identity",
         "cause_types",
     }
+
+
+def test_the_raised_traceback_shows_both_failures(tmp_path, monkeypatch):
+    _store, error, rollback = _purge_then_rollback_failure(tmp_path, monkeypatch)
+
+    rendered = "".join(traceback.format_exception(error))
+
+    assert str(rollback) in rendered
+    assert str(rollback.__cause__) in rendered  # the purge failure, shown as the first cause
+    assert rendered.index(str(rollback.__cause__)) < rendered.index(str(rollback))
+
+
+def test_a_broken_stderr_does_not_hide_either_error_or_skip_the_receipt(tmp_path, monkeypatch):
+    store, error, rollback = _purge_then_rollback_failure(tmp_path, monkeypatch, broken_stderr=True)
+
+    assert "rollback failed" in str(error)  # the right error still propagates
+    assert error.__cause__ is rollback and rollback.__cause__ is not None
+    record = json.loads(_fail_event(store))["errors"][-1]  # and the receipt is still FAIL
+    assert record["stage"] == "rollback-existing"
+    assert len(record["cause_types"]) == 2
+
+
+def test_the_fail_record_carries_no_digest_of_the_rollback_message(tmp_path, monkeypatch):
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+    first = _purge_then_rollback_failure(
+        tmp_path / "one", monkeypatch, rollback_message="rollback refused: /secret/path/one.md"
+    )
+    second = _purge_then_rollback_failure(
+        tmp_path / "two", monkeypatch, rollback_message="rollback refused: different text 4821"
+    )
+
+    records = [json.loads(_fail_event(store))["errors"][-1] for store, _e, _r in (first, second)]
+
+    assert records[0]["message_digest"] == records[1]["message_digest"]
+    assert records[0]["message_digest"] == sha256_text(ROLLBACK_FAILED_DIAGNOSTIC_ID)
+    assert records[0]["cause_types"] == records[1]["cause_types"]
+    for (store, error, rollback), record in zip((first, second), records):
+        assert sha256_text(str(error)) != record["message_digest"]
+        assert sha256_text(str(rollback)) != record["message_digest"]
