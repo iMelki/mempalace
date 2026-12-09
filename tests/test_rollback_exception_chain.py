@@ -19,7 +19,7 @@ from test_write_receipts import (
 
 import mempalace.miner as miner_module
 from mempalace.miner import ROLLBACK_FAILED_DIAGNOSTIC_ID, process_file
-from mempalace.write_receipts import ReceiptError, sha256_text
+from mempalace.write_receipts import ReceiptError, ReceiptRecoveryError, sha256_text
 
 
 class _BrokenStream:
@@ -143,9 +143,13 @@ def test_the_raised_traceback_shows_both_failures(tmp_path, monkeypatch):
 
     # The chain itself, on every supported Python: wrapper -> rollback failure -> purge failure.
     assert error.__cause__ is rollback
-    assert rollback.__cause__ is not None and rollback.__cause__ is not rollback
+    purge = rollback.__cause__
+    assert isinstance(purge, ReceiptRecoveryError) and purge is not rollback
+    assert "row set changed after durable snapshot publication; refusing purge" in str(purge)
     if sys.version_info < (3, 10):
-        pytest.skip("Python 3.9 traceback rendering omits this re-linked cause; the chain is asserted above")
+        pytest.skip(
+            "Python 3.9 traceback rendering omits this re-linked cause; the chain is asserted above"
+        )
 
     rendered = "".join(traceback.format_exception(type(error), error, error.__traceback__))
 
