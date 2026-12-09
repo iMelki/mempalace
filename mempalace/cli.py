@@ -1177,10 +1177,8 @@ def cmd_compress(args):
     from .palace import exclusive_palace_writer
 
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
-    if args.dry_run:
-        return _compress_drawers(args, palace_path)
-    # A live compress writes the closets collection, and even opening the palace can
-    # repair SQLite or quarantine index files, so the write lock comes before the first open.
+    # Opening the palace can repair SQLite or quarantine index files, even for a dry run,
+    # so the write lock comes before the first open in both modes.
     with exclusive_palace_writer(palace_path, operation="compress"):
         return _compress_drawers(args, palace_path)
 

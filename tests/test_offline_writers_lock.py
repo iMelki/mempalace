@@ -284,31 +284,110 @@ def test_add_drawer_refuses_a_collection_with_no_verified_palace():
     collection.upsert.assert_not_called()
 
 
-def test_add_drawer_refuses_a_palace_path_that_is_not_a_directory(tmp_path):
-    collection = MagicMock(spec=["upsert"])
+def _collection_of(palace):
+    collection = MagicMock(spec=["upsert", "_origin"])
+    collection._origin.palace_path = str(palace)
+    return collection
 
-    with pytest.raises(ValueError, match="add_drawer refused"):
+
+def test_add_drawer_refuses_an_origin_that_is_not_an_existing_directory(tmp_path):
+    collection = _collection_of(tmp_path / "gone")
+
+    with pytest.raises(ValueError, match="no verifiable palace origin"):
+        add_drawer(collection, "w", "r", "content", "src.md", 0, "agent")
+
+    collection.upsert.assert_not_called()
+
+
+def test_add_drawer_refuses_a_collection_whose_origin_is_unknown(free_palace):
+    collection = MagicMock(spec=["upsert", "_origin"])
+    collection._origin = None
+
+    with pytest.raises(ValueError, match="no verifiable palace origin"):
         add_drawer(
-            collection, "w", "r", "content", "src.md", 0, "agent", palace_path=str(tmp_path / "x")
+            collection, "w", "r", "content", "src.md", 0, "agent", palace_path=str(free_palace)
         )
 
     collection.upsert.assert_not_called()
 
 
-def test_add_drawer_writes_under_the_lock_given_an_explicit_palace(free_palace):
+def test_add_drawer_does_not_trust_palace_path_over_the_collection_origin(free_palace):
+    """A palace_path alone must not stand in for an origin the collection does not have."""
     collection = MagicMock(spec=["upsert"])
+
+    with pytest.raises(ValueError, match="no verifiable palace origin"):
+        add_drawer(
+            collection, "w", "r", "content", "src.md", 0, "agent", palace_path=str(free_palace)
+        )
+
+    collection.upsert.assert_not_called()
+
+
+def test_add_drawer_writes_under_the_lock_of_the_collection_origin(free_palace):
+    collection = _collection_of(free_palace)
     held_during_write = []
     collection.upsert.side_effect = lambda **_kw: held_during_write.append(
         _lock_is_held_by_someone(free_palace)
     )
 
-    added = add_drawer(
-        collection, "w", "r", "content", "src.md", 0, "agent", palace_path=str(free_palace)
-    )
+    added = add_drawer(collection, "w", "r", "content", "src.md", 0, "agent")
 
     assert added is True
     assert held_during_write == [True]
     assert _lock_is_held_by_someone(free_palace) is False
+
+
+def test_add_drawer_accepts_a_palace_path_that_resolves_to_the_same_palace(free_palace):
+    collection = _collection_of(free_palace)
+    same_palace_spelled_differently = str(free_palace / "." / ".." / free_palace.name)
+
+    added = add_drawer(
+        collection,
+        "w",
+        "r",
+        "content",
+        "src.md",
+        0,
+        "agent",
+        palace_path=same_palace_spelled_differently,
+    )
+
+    assert added is True
+    collection.upsert.assert_called_once()
+
+
+def test_add_drawer_with_a_mismatched_palace_path_writes_nothing_to_either_palace(tmp_path):
+    from mempalace.palace import get_collection
+
+    palace_a, palace_b = tmp_path / "palace_a", tmp_path / "palace_b"
+    palace_a.mkdir()
+    palace_b.mkdir()
+    collection_a = get_collection(str(palace_a))  # real backend: its origin is palace A
+    get_collection(str(palace_b))
+    before = (_snapshot(palace_a), _snapshot(palace_b))
+
+    with pytest.raises(ValueError, match="palace_path does not match"):
+        add_drawer(
+            collection_a, "w", "r", "content", "src.md", 0, "agent", palace_path=str(palace_b)
+        )
+
+    assert (_snapshot(palace_a), _snapshot(palace_b)) == before  # no file changed in either
+    assert collection_a.count() == 0  # and nothing was written
+
+
+def test_add_drawer_with_a_matching_palace_path_writes_one_drawer(tmp_path):
+    from mempalace.palace import get_collection
+
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    collection = get_collection(str(palace))
+
+    added = add_drawer(
+        collection, "w", "r", "content", "src.md", 0, "agent", palace_path=str(palace)
+    )
+
+    assert added is True
+    assert collection.count() == 1
 
 
 @patch("mempalace.repair.ChromaBackend")
@@ -423,8 +502,11 @@ def _writer_calls(palace):
         "dedup-same-filename": lambda: dedup.apply_same_filename_dedup(
             palace_path=path, dry_run=False
         ),
+        "compress-dry-run": lambda: cli.cmd_compress(
+            Namespace(palace=path, config=None, wing=None, dry_run=True)
+        ),
         "add_drawer": lambda: add_drawer(
-            MagicMock(), "w", "r", "content", "src.md", 0, "agent", palace_path=path
+            _collection_of(palace), "w", "r", "content", "src.md", 0, "agent"
         ),
     }
 
@@ -436,6 +518,7 @@ def _writer_calls(palace):
         "repair-max-seq-id",
         "repair-sqlite-replay",
         "compress",
+        "compress-dry-run",
         "prune",
         "rebuild",
         "dedup",

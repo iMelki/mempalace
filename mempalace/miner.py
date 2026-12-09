@@ -877,6 +877,11 @@ def _build_drawer_metadata(
     return metadata
 
 
+def _canonical_palace_path(path) -> str:
+    """The form used to compare two palace paths: user-expanded, resolved, case-folded."""
+    return os.path.normcase(os.path.realpath(os.path.expanduser(str(path))))
+
+
 def add_drawer(
     collection,
     wing: str,
@@ -893,17 +898,25 @@ def add_drawer(
     miner uses ``_build_drawer_metadata`` + a batched ``collection.upsert``
     to amortize the embedding model's forward-pass cost across chunks.
 
-    The write holds the exclusive palace write lock and needs a verified palace: pass
-    ``palace_path``, or hand in a collection from ``get_collection`` (it knows its
-    palace). A bare ``chromadb`` collection carries no palace, so it is refused with
-    ``ValueError`` rather than written without the lock. Raises ``PalaceWriteLocked``
-    when another writer holds the lock.
+    The write holds the exclusive palace write lock of the palace the collection came
+    from: a collection returned by ``get_collection`` knows its palace (its origin). The
+    lock is bound to that origin. ``palace_path`` is optional and only a cross-check: when
+    given it must resolve to the same palace, or the call is refused with ``ValueError``.
+    A collection whose origin cannot be verified (a bare ``chromadb`` collection, or an
+    origin that is not an existing directory) is refused too, never written unlocked.
+    Raises ``PalaceWriteLocked`` when another writer holds the lock.
     """
-    palace = palace_path or getattr(getattr(collection, "_origin", None), "palace_path", None)
-    if not palace or not os.path.isdir(str(palace)):
+    origin = getattr(getattr(collection, "_origin", None), "palace_path", None)
+    if not origin or not os.path.isdir(str(origin)):
         raise ValueError(
-            "add_drawer refused: no existing palace directory to lock. Pass palace_path=... "
-            "or a collection returned by get_collection()."
+            "add_drawer refused: the collection has no verifiable palace origin. Pass a "
+            "collection returned by get_collection()."
+        )
+    palace = _canonical_palace_path(origin)
+    if palace_path is not None and _canonical_palace_path(palace_path) != palace:
+        raise ValueError(
+            "add_drawer refused: palace_path does not match the palace the collection "
+            "belongs to, so the lock would not cover the write."
         )
     drawer_id = f"drawer_{wing}_{room}_{hashlib.sha256((source_file + str(chunk_index)).encode()).hexdigest()[:24]}"
     try:
@@ -915,7 +928,7 @@ def add_drawer(
     )
     from .palace import exclusive_palace_writer
 
-    with exclusive_palace_writer(str(palace), operation="add_drawer"):
+    with exclusive_palace_writer(palace, operation="add_drawer"):
         collection.upsert(documents=[content], ids=[drawer_id], metadatas=[metadata])
     return True
 
