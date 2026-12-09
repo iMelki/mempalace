@@ -220,13 +220,18 @@ def _same_palace(
     return scope.palace_path == resolved
 
 
-def _require_managed_write_scope(palace_path: Union[str, os.PathLike]) -> _ManagedWriteScope:
-    resolved = Path(palace_path).expanduser().resolve()
+def _require_managed_write_scope(
+    palace_path: Union[str, os.PathLike, PalaceIdentity],
+) -> _ManagedWriteScope:
+    identity = _identity_of(palace_path)
+    resolved = (
+        Path(identity.path) if identity is not None else Path(palace_path).expanduser().resolve()
+    )
     current = _MANAGED_WRITE_SCOPE.get()
     if (
         current is None
         or current.authority is not _MANAGED_WRITE_AUTHORITY
-        or not _same_palace(current, resolved, _identity_of(palace_path))
+        or not _same_palace(current, resolved, identity)
     ):
         raise ReceiptRecoveryError(
             "managed collection mutation requires the exclusive palace write scope"

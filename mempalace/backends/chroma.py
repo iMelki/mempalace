@@ -1097,51 +1097,81 @@ class ChromaCollection(BaseCollection):
 # chromadb keeps one "system" per persist directory and finds it by PATH TEXT
 # (``SharedSystemClient._identifier_to_system``). A directory replaced under the same
 # path would be handed the old system, so its identity and lock would bind to the old
-# directory's files. This records which directory identity (``PalaceIdentity.key``) each
-# live system was opened for, so a reopen can tell a replaced directory from the same one.
-_PATH_BOUND_KEYS: dict[str, Any] = {}
-_PATH_BOUND_LOCK = threading.Lock()
+# directory's files. ``_PATH_BOUND_KEYS`` records, per path, which directory identity
+# (``PalaceIdentity.key``) the live system was opened for, together with that system, so
+# a reopen can tell a replaced directory from the same one. A live system with no record,
+# or whose record belongs to another system object, is foreign and is never assumed to match.
+_PATH_BOUND_KEYS: dict[str, tuple] = {}
+_PATH_BOUND_GUARD = threading.Lock()
+_PATH_BOUND_LOCKS: dict[str, Any] = {}
+
+
+def _path_bound_lock(palace_path: str):
+    """One lock per palace path: check, evict, construct, verify and record are one step."""
+    with _PATH_BOUND_GUARD:
+        lock = _PATH_BOUND_LOCKS.get(palace_path)
+        if lock is None:
+            lock = _PATH_BOUND_LOCKS[palace_path] = threading.RLock()
+        return lock
+
+
+def _record_path_bound_system(palace_path: str, identity: PalaceIdentity) -> None:
+    """Record which directory the live system for ``palace_path`` was opened for."""
+    from chromadb.api.shared_system_client import SharedSystemClient
+
+    system = SharedSystemClient._identifier_to_system.get(palace_path)
+    if system is not None:
+        _PATH_BOUND_KEYS[palace_path] = (identity.key, system)
+
+
+def _drop_dead_path_record(palace_path: str) -> None:
+    """Forget the record for a path whose system is gone, so no stale key outlives it."""
+    from chromadb.api.shared_system_client import SharedSystemClient
+
+    if palace_path not in SharedSystemClient._identifier_to_system:
+        _PATH_BOUND_KEYS.pop(palace_path, None)
 
 
 def _release_path_bound_system(palace_path: str, identity: PalaceIdentity) -> None:
     """Never let a new directory at ``palace_path`` inherit a system built for another one.
 
+    The caller holds the path's lock for the whole open sequence.
+
     * No live system for the path: nothing to do (a stale record is dropped).
-    * A live system opened for this same directory: shared as before.
-    * A live system opened for a different directory, with handles still open: refuse
-      with :class:`PalaceIdentityError`; those handles must be closed first.
-    * A live system for a different directory that no handle references any more: evict
-      it, stop it, and verify it is gone before anything is constructed.
+    * A live system recorded for this same directory: shared as before.
+    * Any other live system (recorded for a different directory, or with no record at all,
+      or recorded for a different system object): foreign. Refuse with
+      :class:`PalaceIdentityError` while handles are open on it; otherwise evict it, stop
+      it, and verify it is gone before anything is constructed.
     """
     from chromadb.api.shared_system_client import SharedSystemClient
 
-    with _PATH_BOUND_LOCK:
-        if palace_path not in SharedSystemClient._identifier_to_system:
-            _PATH_BOUND_KEYS.pop(palace_path, None)
-            return
-        recorded = _PATH_BOUND_KEYS.get(palace_path)
-        if recorded is None or recorded == identity.key:
-            return
-        references = SharedSystemClient._identifier_to_refcount.get(palace_path, 0)
-        if references > 0:
-            raise PalaceIdentityError(
-                f"palace identity refused: {palace_path} is held open by a ChromaDB system "
-                f"opened for a different directory ({references} handle(s) still open); "
-                "close the old handles before opening the replacement directory."
-            )
-        stale = SharedSystemClient._identifier_to_system.pop(palace_path, None)
-        SharedSystemClient._identifier_to_refcount.pop(palace_path, None)
-        if stale is not None:
-            try:
-                stale.stop()
-            except Exception:
-                logger.debug("stopping an evicted ChromaDB system failed", exc_info=True)
-        if palace_path in SharedSystemClient._identifier_to_system:
-            raise PalaceIdentityError(
-                f"palace identity refused: the stale ChromaDB system for {palace_path} "
-                "could not be evicted."
-            )
+    live = SharedSystemClient._identifier_to_system.get(palace_path)
+    if live is None:
         _PATH_BOUND_KEYS.pop(palace_path, None)
+        return
+    recorded = _PATH_BOUND_KEYS.get(palace_path)
+    if recorded is not None and recorded[1] is live and recorded[0] == identity.key:
+        return
+    references = SharedSystemClient._identifier_to_refcount.get(palace_path, 0)
+    if references > 0:
+        raise PalaceIdentityError(
+            f"palace identity refused: {palace_path} is held open by a ChromaDB system "
+            f"that was not opened for this directory ({references} handle(s) still open); "
+            "close the old handles before opening it."
+        )
+    SharedSystemClient._identifier_to_system.pop(palace_path, None)
+    SharedSystemClient._identifier_to_refcount.pop(palace_path, None)
+    try:
+        live.stop()
+    except Exception:
+        logger.debug("stopping an evicted ChromaDB system failed", exc_info=True)
+    if palace_path in SharedSystemClient._identifier_to_system:
+        raise PalaceIdentityError(
+            f"palace identity refused: the stale ChromaDB system for {palace_path} "
+            "could not be evicted."
+        )
+    _PATH_BOUND_KEYS.pop(palace_path, None)
 
 
 class ChromaBackend(BaseBackend):
@@ -1313,18 +1343,25 @@ class ChromaBackend(BaseBackend):
             cached = None
 
         if cached is None:
-            _release_path_bound_system(palace_path, identity)
-            ChromaBackend._prepare_palace_for_open(palace_path)
-            opened = chromadb.PersistentClient(path=palace_path)
-            _PATH_BOUND_KEYS[palace_path] = key
-            try:
-                identity.verify()  # the directory must still be the one just opened
-            except PalaceIdentityError:
-                self._close_client(opened)
-                raise
-            cached = opened
-            self._clients[key] = cached
-            self._key_paths[key] = palace_path
+            # One step per palace path: no other open of this path interleaves between the
+            # check, the eviction, the construction, the verification and the record.
+            with _path_bound_lock(palace_path):
+                _release_path_bound_system(palace_path, identity)
+                ChromaBackend._prepare_palace_for_open(palace_path)
+                opened = chromadb.PersistentClient(path=palace_path)
+                try:
+                    identity.verify()  # the directory must still be the one just opened
+                except PalaceIdentityError:
+                    # Nothing leaks and nothing is recorded: give back both references.
+                    self._close_client(opened)
+                    self._release_superseded_client(superseded)
+                    self._key_paths.pop(key, None)
+                    _drop_dead_path_record(palace_path)
+                    raise
+                cached = opened
+                self._clients[key] = cached
+                self._key_paths[key] = palace_path
+                _record_path_bound_system(palace_path, identity)
             # Re-stat after the client constructor runs: chromadb creates
             # chroma.sqlite3 lazily, so the stat captured before the call
             # may still be (0, 0.0) on first open.
@@ -1416,8 +1453,22 @@ class ChromaBackend(BaseBackend):
         :attr:`_quarantined_paths` for the rationale (cold-start protection
         vs. runtime thrash on steady-write daemons).
         """
-        ChromaBackend._prepare_palace_for_open(palace_path)
-        return chromadb.PersistentClient(path=palace_path)
+        identity = capture_palace_identity(palace_path, create=True)
+        palace_path = identity.path
+        # Same single step as ``_client``: a client built here is recorded for its directory,
+        # so the backend can tell it from a foreign system and shares it.
+        with _path_bound_lock(palace_path):
+            _release_path_bound_system(palace_path, identity)
+            ChromaBackend._prepare_palace_for_open(palace_path)
+            client = chromadb.PersistentClient(path=palace_path)
+            try:
+                identity.verify()
+            except PalaceIdentityError:
+                ChromaBackend._close_client(client)
+                _drop_dead_path_record(palace_path)
+                raise
+            _record_path_bound_system(palace_path, identity)
+        return client
 
     @staticmethod
     def backend_version() -> str:

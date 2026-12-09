@@ -320,7 +320,9 @@ def test_chroma_cache_picks_up_db_created_after_first_open(tmp_path):
     # Use a real chromadb call so _fix_blob_seq_ids and PersistentClient succeed.
     import chromadb as _chromadb
 
-    _chromadb.PersistentClient(path=str(palace_path)).get_or_create_collection("seed")
+    seeding_client = _chromadb.PersistentClient(path=str(palace_path))
+    seeding_client.get_or_create_collection("seed")
+    seeding_client.close()  # a handle left open would be a foreign system the backend refuses
     assert (palace_path / "chroma.sqlite3").is_file()
 
     # Next _client() call must detect the 0 → nonzero transition and rebuild.
@@ -997,7 +999,7 @@ def test_get_collection_applies_retrofit_on_existing_palace(tmp_path):
     # Simulate a legacy palace: create collection without num_threads
     bootstrap_client = chromadb.PersistentClient(path=str(palace_path))
     bootstrap_client.create_collection("mempalace_drawers", metadata={"hnsw:space": "cosine"})
-    del bootstrap_client  # drop reference so a fresh client reopens cleanly
+    bootstrap_client.close()  # give the reference back so a fresh client reopens cleanly
 
     wrapper = ChromaBackend().get_collection(
         str(palace_path),

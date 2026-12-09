@@ -10,8 +10,11 @@
 
 import gc
 import os
+import threading
+import time
 from contextlib import contextmanager
 
+import chromadb
 import pytest
 from chromadb.api.shared_system_client import SharedSystemClient
 
@@ -76,7 +79,7 @@ def test_a_live_system_for_another_directory_refuses_while_its_handles_are_open(
     path = _live_path(palace)
     system = SharedSystemClient._identifier_to_system[path]
     # The path now names a different directory than the one the live system was opened for.
-    chroma_module._PATH_BOUND_KEYS[path] = ("replaced", 0)
+    chroma_module._PATH_BOUND_KEYS[path] = (("replaced", 0), system)
 
     with pytest.raises(PalaceIdentityError, match="still open"):
         backends().get_collection(str(palace), "drawers", create=True)
@@ -197,3 +200,168 @@ def test_a_scope_binds_exactly_the_identity_the_lock_yielded(tmp_path):
     palace.mkdir()
     with _wr.managed_write_scope(str(palace), lock_factory=mine_palace_lock) as scope:
         assert scope.file_id == capture_palace_identity(str(palace)).file_id
+
+
+# ── Round 2: unrecorded systems, concurrent opens, a verify failure after the build ───
+
+
+def test_an_unrecorded_live_system_is_foreign_and_refused_while_it_has_handles(backends, tmp_path):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    path = _live_path(palace)
+    direct = chromadb.PersistentClient(path=path)  # opened outside the backend: no record
+    system = SharedSystemClient._identifier_to_system[path]
+    assert path not in chroma_module._PATH_BOUND_KEYS
+
+    with pytest.raises(PalaceIdentityError, match="still open"):
+        backends().get_collection(str(palace), "drawers", create=True)
+
+    assert SharedSystemClient._identifier_to_system[path] is system  # nothing was evicted
+    direct.close()
+    assert backends().get_collection(str(palace), "drawers", create=True).count() == 0
+
+
+def test_an_unrecorded_live_system_without_handles_is_evicted_and_verified_gone(backends, tmp_path):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    path = _live_path(palace)
+    direct = chromadb.PersistentClient(path=path)
+    stale = SharedSystemClient._identifier_to_system[path]
+    direct.close()
+    assert path not in SharedSystemClient._identifier_to_system
+    SharedSystemClient._identifier_to_system[path] = stale  # outlived its handles, no record
+
+    new = backends().get_collection(str(palace), "drawers", create=True)
+
+    assert SharedSystemClient._identifier_to_system[path] is not stale
+    new.add(documents=["fresh"], ids=["fresh-1"])
+    assert new.count() == 1
+
+
+def test_concurrent_opens_of_one_path_never_interleave(backends, tmp_path, monkeypatch):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    first, second = backends(), backends()
+    real = chromadb.PersistentClient
+    state = {"inside": 0, "most": 0}
+    guard = threading.Lock()
+
+    def slow_persistent_client(*args, **kwargs):
+        with guard:
+            state["inside"] += 1
+            state["most"] = max(state["most"], state["inside"])
+        time.sleep(0.3)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            with guard:
+                state["inside"] -= 1
+
+    monkeypatch.setattr(chromadb, "PersistentClient", slow_persistent_client)
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def opener(backend):
+        barrier.wait()
+        try:
+            backend.get_collection(str(palace), "drawers", create=True)
+        except Exception as exc:  # collected and asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=opener, args=(b,)) for b in (first, second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+
+    assert not errors
+    assert state["most"] == 1  # the check, build, verify and record of one path never overlap
+
+
+def test_a_verify_failure_after_the_client_is_built_leaves_nothing_open_or_recorded(
+    backends, tmp_path, monkeypatch
+):
+    palace = tmp_path / "palace"
+    backend = backends()
+    backend.get_collection(str(palace), "drawers", create=True).add(
+        documents=["old"], ids=["old-1"]
+    )
+    path = _live_path(palace)
+    db = os.path.join(path, "chroma.sqlite3")
+    stat = os.stat(db)
+    os.utime(db, (stat.st_atime, stat.st_mtime + 5))  # the cached client is now superseded
+    real_client, real_verify = chromadb.PersistentClient, PalaceIdentity.verify
+    built = {"yes": False}
+
+    def building(*args, **kwargs):
+        client = real_client(*args, **kwargs)
+        built["yes"] = True
+        return client
+
+    def failing_verify(self, **kwargs):
+        if built["yes"]:
+            built["yes"] = False
+            raise PalaceIdentityError("palace identity refused: moved after the build")
+        return real_verify(self, **kwargs)
+
+    monkeypatch.setattr(chromadb, "PersistentClient", building)
+    monkeypatch.setattr(PalaceIdentity, "verify", failing_verify)
+
+    with pytest.raises(PalaceIdentityError, match="moved after the build"):
+        backend.get_collection(str(palace), "drawers", create=True)
+
+    assert path not in SharedSystemClient._identifier_to_system  # new and superseded both closed
+    assert path not in chroma_module._PATH_BOUND_KEYS  # nothing recorded under a stale key
+    assert backend._key_paths == {}
+
+
+# ── Round 2: smaller findings ─────────────────────────────────────────────────
+
+
+def test_require_managed_write_scope_accepts_a_palace_identity(tmp_path):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    identity = capture_palace_identity(str(palace))
+    with pytest.raises(_wr.ReceiptRecoveryError):
+        _wr._require_managed_write_scope(identity)  # no scope held: refused, not a TypeError
+    with _wr.managed_write_scope(identity, lock_factory=mine_palace_lock):
+        assert _wr._require_managed_write_scope(identity) is not None
+
+
+def test_a_missing_palace_on_a_filesystem_without_inodes_is_refused_and_not_created(
+    tmp_path, monkeypatch
+):
+    real_stat = os.stat
+    root = str(tmp_path)
+
+    def stat_without_inodes(path, *args, **kwargs):
+        result = real_stat(path, *args, **kwargs)
+        if str(path).startswith(root):
+            fields = list(result)
+            fields[1] = 0  # st_ino
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(os, "stat", stat_without_inodes)
+    palace = tmp_path / "new-palace"
+
+    with pytest.raises(PalaceIdentityError, match="st_ino is 0"):
+        with mine_palace_lock(str(palace)):
+            pytest.fail("a writer must not be admitted without a file identity")
+
+    assert not palace.exists()
+
+
+def test_a_client_from_make_client_is_recorded_and_shared_by_the_backend(backends, tmp_path):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    client = ChromaBackend.make_client(str(palace))
+    try:
+        path = _live_path(palace)
+        system = SharedSystemClient._identifier_to_system[path]
+        assert chroma_module._PATH_BOUND_KEYS[path][1] is system
+        shared = backends().get_collection(str(palace), "drawers", create=True)  # not refused
+        assert SharedSystemClient._identifier_to_system[path] is system
+        assert shared.count() == 0
+    finally:
+        client.close()

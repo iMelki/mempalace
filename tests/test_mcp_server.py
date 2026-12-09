@@ -15,6 +15,8 @@ import time
 
 import pytest
 
+from mempalace.backends.chroma import ChromaBackend
+
 
 @pytest.fixture(autouse=True)
 def _healthy_disposable_hnsw_probe(monkeypatch):
@@ -52,9 +54,8 @@ def _get_collection(palace_path, create=False):
     Returns (client, collection) so callers can clean up the client
     when they are done.
     """
-    import chromadb
 
-    client = chromadb.PersistentClient(path=palace_path)
+    client = ChromaBackend.make_client(palace_path)
     if create:
         return (
             client,
@@ -584,12 +585,11 @@ class TestReadTools:
     def test_hnsw_unknown_status_fails_closed_without_opening_chroma(
         self, monkeypatch, config, palace_path, kg
     ):
-        import chromadb
 
         from mempalace import mcp_server
 
         _patch_mcp_server(monkeypatch, config, kg)
-        client = chromadb.PersistentClient(path=palace_path)
+        client = ChromaBackend.make_client(palace_path)
         del client
         mcp_server._invalidate_hnsw_capacity_probe_cache()
         monkeypatch.setattr(mcp_server, "_vector_disabled", False)
@@ -654,18 +654,17 @@ class TestReadTools:
         collection has not been created (no mine or add_drawer yet).  Status
         should return total_drawers: 0, not 'No palace found'.
         """
-        import chromadb
 
         _patch_mcp_server(monkeypatch, config, kg)
         # Create the DB file (init does this) but NOT the collection
-        client = chromadb.PersistentClient(path=palace_path)
+        client = ChromaBackend.make_client(palace_path)
         del client
         from mempalace.mcp_server import tool_status
 
         result = tool_status()
         assert "error" not in result, f"cold-start should not error: {result}"
         assert result["total_drawers"] == 0
-        check_client = chromadb.PersistentClient(path=palace_path)
+        check_client = ChromaBackend.make_client(palace_path)
         assert "mempalace_drawers" not in {
             collection.name for collection in check_client.list_collections()
         }
@@ -716,10 +715,9 @@ class TestReadTools:
         assert "error" not in result
 
     def test_status_does_not_resolve_embedding_function(self, monkeypatch, config, palace_path, kg):
-        import chromadb
 
         _patch_mcp_server(monkeypatch, config, kg)
-        client = chromadb.PersistentClient(path=palace_path)
+        client = ChromaBackend.make_client(palace_path)
         del client
         from mempalace import mcp_server
 

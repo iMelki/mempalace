@@ -14,7 +14,12 @@ import sys
 import time
 
 from .backends.chroma import ChromaBackend
-from .palace_identity import PalaceIdentity, capture_palace_identity, lock_digest
+from .palace_identity import (
+    PalaceIdentity,
+    PalaceIdentityError,
+    capture_palace_identity,
+    lock_digest,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -465,6 +470,29 @@ class MineAlreadyRunning(RuntimeError):
     """Raised when another `mempalace mine` already holds the per-palace lock."""
 
 
+def _require_file_ids_under(palace_path) -> None:
+    """Refuse, before creating anything, a missing palace whose filesystem reports no inode.
+
+    The directory would be created at the nearest existing ancestor's filesystem, so that
+    ancestor is probed: ``st_ino == 0`` there means the new directory could not be
+    identified either, and a writer is refused without leaving a directory behind.
+    """
+    from .palace_identity import resolve_palace_path
+
+    ancestor = resolve_palace_path(palace_path)
+    while not os.path.isdir(ancestor):
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            return
+        ancestor = parent
+    if not os.stat(ancestor).st_ino:
+        raise PalaceIdentityError(
+            f"palace identity refused: {ancestor} has no stable file identity (st_ino is 0), "
+            "so a palace cannot be created and identified under it; this filesystem is "
+            "read-only for writers."
+        )
+
+
 @contextlib.contextmanager
 def mine_palace_lock(palace_path):
     """Per-palace non-blocking lock around the full `mine` pipeline.
@@ -516,7 +544,12 @@ def mine_palace_lock(palace_path):
     if isinstance(palace_path, PalaceIdentity):
         identity = palace_path
     else:
-        identity = capture_palace_identity(palace_path, create=True)
+        try:
+            identity = capture_palace_identity(palace_path)
+        except FileNotFoundError:
+            # Not there yet: it is created below, but only on a filesystem that can name it.
+            _require_file_ids_under(palace_path)
+            identity = capture_palace_identity(palace_path, create=True)
     identity.require_file_id()  # refuse before any lock file exists
     resolved = identity.path
     palace_key = lock_digest(identity.key)
