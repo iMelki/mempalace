@@ -25,7 +25,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional, Union
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
 from .version import __version__
 
@@ -1328,20 +1328,45 @@ class SourceWriteReceiptSession:
         self.relations.pop("invalidation_records", None)
         self.counts["items_invalidated"] = 0
 
-    def record_error(self, error: BaseException, *, stage: str) -> dict:
-        """Record a non-secret error type and message digest."""
+    def record_error(
+        self,
+        error: BaseException,
+        *,
+        stage: str,
+        cause_types: Sequence[str] = (),
+        diagnostic_id: Optional[str] = None,
+    ) -> dict:
+        """Record a non-secret error type and message digest.
+
+        ``cause_types`` lists exception type names only, for failures whose original
+        cause would otherwise be lost. Message text is never recorded.
+
+        ``diagnostic_id`` is a fixed, non-secret label for failures whose message can
+        carry free text (paths, row contents). When given, the digest and the shared
+        identity are computed from it instead of the message, so no free text reaches
+        the receipt, not even as a digest.
+        """
         self._ensure_open()
         _require_text(stage, "error stage")
         error_type = f"{type(error).__module__}.{type(error).__name__}"
+        message = (
+            str(error)
+            if diagnostic_id is None
+            else _require_text(diagnostic_id, "error diagnostic id")
+        )
         record = {
             "type": error_type,
             "stage": stage,
-            "message_digest": sha256_text(str(error)),
+            "message_digest": sha256_text(message),
             "shared_message_identity": self.store._pseudonym(
                 "shared-error-message",
-                f"{self.receipt_id}\0{stage}\0{error_type}\0{error}",
+                f"{self.receipt_id}\0{stage}\0{error_type}\0{message}",
             ),
         }
+        if cause_types:
+            record["cause_types"] = [
+                _require_text(name, "error cause type") for name in cause_types
+            ]
         self.errors.append(record)
         self.counts["errors"] = len(self.errors)
         return record
@@ -1375,9 +1400,16 @@ class SourceWriteReceiptSession:
         self.stage = stage
         return self._emit("ABORT")
 
-    def fail(self, error: BaseException, *, stage: str = "write") -> dict:
+    def fail(
+        self,
+        error: BaseException,
+        *,
+        stage: str = "write",
+        cause_types: Sequence[str] = (),
+        diagnostic_id: Optional[str] = None,
+    ) -> dict:
         """Append FAIL for a source processing or persistence error."""
-        self.record_error(error, stage=stage)
+        self.record_error(error, stage=stage, cause_types=cause_types, diagnostic_id=diagnostic_id)
         self.stage = stage
         return self._emit("FAIL")
 

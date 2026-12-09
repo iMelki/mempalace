@@ -1119,6 +1119,22 @@ class _ReceiptedCollectionWriter:
         )
 
 
+#: Fixed label recorded in place of the rollback wrapper's message in the FAIL receipt.
+ROLLBACK_FAILED_DIAGNOSTIC_ID = "managed-source-rollback-failed"
+
+
+def _exception_label(exc: BaseException, limit: int = 500) -> str:
+    """One line naming an exception's type and message, bounded for logs and stderr."""
+    text = " ".join(str(exc).split())
+    if len(text) > limit:
+        text = text[:limit] + "..."
+    return f"{type(exc).__module__}.{type(exc).__qualname__}: {text}"
+
+
+def _exception_type_name(exc: BaseException) -> str:
+    return f"{type(exc).__module__}.{type(exc).__qualname__}"
+
+
 def _rollback_file_mutations(
     receipt: SourceWriteReceiptSession,
     mutated: list[tuple[str, object, object]],
@@ -1154,7 +1170,51 @@ def _rollback_file_mutations(
         except Exception as exc:
             failures.append(exc)
     if failures:
-        raise ReceiptError("managed source rollback failed") from failures[0]
+        error = ReceiptError(
+            f"managed source rollback failed: {_exception_label(failures[0])}"
+            + (f" (+{len(failures) - 1} more)" if len(failures) > 1 else "")
+        )
+        error.rollback_failures = tuple(failures)
+        raise error from failures[0]
+
+
+def _report_failed_rollback(
+    receipt: SourceWriteReceiptSession,
+    rollback_exc: ReceiptError,
+    purge_exc: BaseException,
+    *,
+    stage: str,
+) -> None:
+    """Keep the original failure visible when a rollback also fails.
+
+    The message text goes to stderr and the exception notes only. The FAIL record
+    carries exception types and a fixed diagnostic id, never message text, not even as
+    a digest of it. Writing to stderr is best effort: a broken stderr must not hide
+    either error or skip the receipt.
+    """
+    try:
+        print(
+            f"mempalace: managed source write failed at stage {stage}: "
+            f"{_exception_label(purge_exc)}",
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:  # noqa: BLE001 - reporting must never replace the failure it reports
+        pass
+    failures = getattr(rollback_exc, "rollback_failures", ()) or ()
+    rollback_types = [_exception_type_name(failure) for failure in failures[:1]]
+    add_note = getattr(rollback_exc, "add_note", None)
+    if add_note is not None:
+        add_note(f"original failure at stage {stage}: {_exception_label(purge_exc)}")
+    if failures and failures[0] is not purge_exc and failures[0].__cause__ is None:
+        # Keep both tracebacks reachable: purge failure -> rollback failure -> wrapper.
+        failures[0].__cause__ = purge_exc
+    receipt.fail(
+        rollback_exc,
+        stage="rollback-existing",
+        cause_types=[_exception_type_name(purge_exc), *rollback_types],
+        diagnostic_id=ROLLBACK_FAILED_DIAGNOSTIC_ID,
+    )
 
 
 def _persist_file_chunks(
@@ -1378,8 +1438,8 @@ def _persist_file_chunks(
                             incomplete_purge=incomplete_purge,
                         )
                     except ReceiptError as rollback_exc:
-                        receipt.fail(rollback_exc, stage="rollback-existing")
-                        raise rollback_exc from exc
+                        _report_failed_rollback(receipt, rollback_exc, exc, stage=stage)
+                        raise rollback_exc
                 if isinstance(exc, Exception):
                     receipt.fail(exc, stage=stage)
             raise
@@ -1506,8 +1566,8 @@ def _complete_zero_output(
                             incomplete_purge=incomplete_purge,
                         )
                     except ReceiptError as rollback_exc:
-                        receipt.fail(rollback_exc, stage="rollback-existing")
-                        raise rollback_exc from exc
+                        _report_failed_rollback(receipt, rollback_exc, exc, stage=stage)
+                        raise rollback_exc
                 if isinstance(exc, Exception):
                     receipt.fail(exc, stage=stage)
             raise
