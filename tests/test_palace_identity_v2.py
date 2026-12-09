@@ -574,3 +574,130 @@ def test_the_mutation_boundary_reverifies_a_passed_identity_against_the_director
         palace.mkdir()  # same path text, another directory
         with pytest.raises(PalaceIdentityError, match="no longer the directory"):
             _wr._require_managed_write_scope(identity)
+
+
+# ── Round 4: make_client shares the verified step; no directory on an inode-less volume ──
+
+
+def test_make_client_verifies_the_identity_inside_the_mutex_before_the_pre_open_pass(
+    tmp_path, monkeypatch
+):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    real_lock = chroma_module._path_bound_lock
+    prepared = []
+
+    class ReplacingLock:
+        """Replaces the directory while the caller waits for the mutex."""
+
+        def __init__(self, path):
+            self.inner = real_lock(path)
+
+        def __enter__(self):
+            self.inner.acquire()
+            os.rename(palace, tmp_path / "palace_replaced")
+            palace.mkdir()
+            return self
+
+        def __exit__(self, *exc):
+            self.inner.release()
+
+    monkeypatch.setattr(chroma_module, "_path_bound_lock", ReplacingLock)
+    monkeypatch.setattr(
+        ChromaBackend, "_prepare_palace_for_open", staticmethod(lambda p: prepared.append(p))
+    )
+
+    with pytest.raises(PalaceIdentityError, match="no longer the directory"):
+        ChromaBackend.make_client(str(palace))
+
+    assert prepared == []  # the pre-open pass never touched the replacement directory
+
+
+@pytest.mark.parametrize("opener", ["client", "make_client", "get_collection"])
+def test_a_missing_palace_on_an_inode_less_volume_is_refused_before_it_is_created(
+    backends, tmp_path, monkeypatch, opener
+):
+    real_stat = os.stat
+    root = str(tmp_path)
+
+    def stat_without_inodes(path, *args, **kwargs):
+        result = real_stat(path, *args, **kwargs)
+        if str(path).startswith(root):
+            fields = list(result)
+            fields[1] = 0  # st_ino
+            return os.stat_result(fields)
+        return result
+
+    monkeypatch.setattr(os, "stat", stat_without_inodes)
+    palace = tmp_path / "new-palace"
+    backend = backends()
+    calls = {
+        "client": lambda: backend._client(str(palace)),
+        "make_client": lambda: ChromaBackend.make_client(str(palace)),
+        "get_collection": lambda: backend.get_collection(str(palace), "drawers", create=True),
+    }
+
+    with pytest.raises(PalaceIdentityError, match="st_ino is 0"):
+        calls[opener]()
+
+    assert not palace.exists()  # nothing was created on a volume that cannot identify it
+
+
+# ── Round 5: compress writes its closets through the locked identity too ──────────
+
+
+def test_compress_refuses_to_write_closets_when_the_directory_is_replaced_after_the_read(
+    tmp_path, monkeypatch
+):
+    import argparse
+
+    from chromadb.errors import NotFoundError
+
+    from mempalace.cli import cmd_compress
+
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    created, upserted = [], []
+
+    class ClosetsCollection:
+        def upsert(self, **kwargs):
+            upserted.append(kwargs)
+
+    class DrawersCollection:
+        def get(self, **_kwargs):
+            # The only read: once its rows are in hand, the directory is replaced, before the
+            # closets are written.
+            rows = {
+                "documents": ["Some long drawer text to compress for the closets."],
+                "metadatas": [{"wing": "w", "room": "r", "source_file": "a.txt"}],
+                "ids": ["d1"],
+            }
+            os.rename(palace, tmp_path / "palace_replaced")
+            palace.mkdir()
+            return rows
+
+    drawers = DrawersCollection()
+
+    class FakeClient:
+        def get_collection(self, name, **_kwargs):
+            if name == "mempalace_drawers":
+                return drawers
+            raise NotFoundError(name)
+
+        def create_collection(self, name, **_kwargs):
+            created.append(name)
+            return ClosetsCollection()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(chromadb, "PersistentClient", lambda **_kw: FakeClient())
+    monkeypatch.setattr(ChromaBackend, "_prepare_palace_for_open", staticmethod(lambda _p: None))
+    monkeypatch.setattr(ChromaBackend, "_resolve_embedding_function", staticmethod(lambda: None))
+    monkeypatch.setattr(chroma_module, "_pin_hnsw_threads", lambda _collection: None)
+    args = argparse.Namespace(palace=str(palace), wing=None, dry_run=False, config=None)
+
+    with pytest.raises(PalaceIdentityError, match="no longer the directory"):
+        cmd_compress(args)
+
+    assert created == [] and upserted == []  # nothing was written into the other palace

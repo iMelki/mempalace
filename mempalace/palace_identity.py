@@ -141,3 +141,24 @@ def capture_palace_identity(path, *, create: bool = False) -> PalaceIdentity:
             f"palace identity refused: {resolved} changed while it was being opened."
         )
     return PalaceIdentity(path=settled, stat_result=after)
+
+
+def require_file_ids_under(palace_path) -> None:
+    """Refuse, before creating anything, a missing palace whose filesystem reports no inode.
+
+    The directory would be created at the nearest existing ancestor's filesystem, so that
+    ancestor is probed: ``st_ino == 0`` there means the new directory could not be
+    identified either, and a writer is refused without leaving a directory behind.
+    """
+    ancestor = resolve_palace_path(palace_path)
+    while not os.path.isdir(ancestor):
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            return
+        ancestor = parent
+    if not os.stat(ancestor).st_ino:
+        raise PalaceIdentityError(
+            f"palace identity refused: {ancestor} has no stable file identity (st_ino is 0), "
+            "so a palace cannot be created and identified under it; this filesystem is "
+            "read-only for writers."
+        )

@@ -22,6 +22,7 @@ from ..palace_identity import (
     PalaceIdentity,
     PalaceIdentityError,
     capture_palace_identity,
+    require_file_ids_under,
     resolve_palace_path,
 )
 from .base import (
@@ -1126,6 +1127,32 @@ def _record_path_bound_system(palace_path: str, identity: PalaceIdentity) -> Non
         _PATH_BOUND_KEYS[palace_path] = (identity.key, system)
 
 
+def _capture_for_open(palace) -> PalaceIdentity:
+    """Capture a palace's identity for opening, creating a missing directory only when safe.
+
+    A palace that does not exist yet on a filesystem with no inodes is refused BEFORE the
+    directory is created: it could not be identified, so it must not be left behind.
+    """
+    try:
+        return capture_palace_identity(palace)
+    except FileNotFoundError:
+        require_file_ids_under(palace)
+        return capture_palace_identity(palace, create=True)
+
+
+def _open_verified(palace_path: str, identity: PalaceIdentity) -> None:
+    """The steps before constructing a client, in one place for ``_client`` and ``make_client``.
+
+    The caller holds the path's mutex. The identity is verified again HERE, inside the mutex
+    and before the pre-open pass (which can repair SQLite or quarantine index files): the
+    identity checked earlier may have gone stale while the caller waited for the mutex. Then
+    a foreign or stale system is refused or evicted, and the pass runs.
+    """
+    identity.verify()
+    _release_path_bound_system(palace_path, identity)
+    ChromaBackend._prepare_palace_for_open(palace_path)
+
+
 def _require_file_id_to_open(identity: PalaceIdentity) -> None:
     """Fail closed: a directory with no inode cannot be told from a replacement.
 
@@ -1352,7 +1379,7 @@ class ChromaBackend(BaseBackend):
         if isinstance(palace, PalaceIdentity):
             identity = palace.verify()  # refuse rather than open a directory that moved
         else:
-            identity = capture_palace_identity(palace, create=True)
+            identity = _capture_for_open(palace)
         _require_file_id_to_open(identity)
         palace_path, key = identity.path, identity.key
         # Cache selection, removal of a superseded client, the check, the eviction, the
@@ -1397,8 +1424,7 @@ class ChromaBackend(BaseBackend):
 
             if cached is None:
                 try:
-                    _release_path_bound_system(palace_path, identity)
-                    ChromaBackend._prepare_palace_for_open(palace_path)
+                    _open_verified(palace_path, identity)
                     opened = chromadb.PersistentClient(path=palace_path)
                     try:
                         identity.verify()  # the directory must still be the one just opened
@@ -1508,14 +1534,13 @@ class ChromaBackend(BaseBackend):
         :attr:`_quarantined_paths` for the rationale (cold-start protection
         vs. runtime thrash on steady-write daemons).
         """
-        identity = capture_palace_identity(palace_path, create=True)
+        identity = _capture_for_open(palace_path)
         _require_file_id_to_open(identity)
         palace_path = identity.path
         # Same single step as ``_client``: a client built here is recorded for its directory,
         # so the backend can tell it from a foreign system and shares it.
         with _path_bound_lock(palace_path):
-            _release_path_bound_system(palace_path, identity)
-            ChromaBackend._prepare_palace_for_open(palace_path)
+            _open_verified(palace_path, identity)
             client = chromadb.PersistentClient(path=palace_path)
             try:
                 identity.verify()
@@ -1564,7 +1589,11 @@ class ChromaBackend(BaseBackend):
             requested_path = identity.path
         else:
             try:
-                identity = capture_palace_identity(requested_path, create=create)
+                identity = (
+                    _capture_for_open(requested_path)
+                    if create
+                    else capture_palace_identity(requested_path)
+                )
             except (FileNotFoundError, NotADirectoryError) as exc:
                 raise PalaceNotFoundError(exc.filename or os.fspath(requested_path)) from exc
         palace_path = identity.path

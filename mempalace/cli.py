@@ -1298,7 +1298,9 @@ def _compress_drawers(args, palace_path, locked=None):
     # Store compressed versions (unless dry-run)
     if not args.dry_run:
         try:
-            comp_col = backend.get_or_create_collection(palace_path, "mempalace_closets")
+            # The same identity the drawers were read through, so the write side refuses a
+            # directory that no longer matches instead of creating closets in another palace.
+            comp_col = backend.get_or_create_collection(target, "mempalace_closets")
             for doc_id, compressed, meta, stats in compressed_entries:
                 comp_meta = dict(meta)
                 comp_meta["compression_ratio"] = round(stats["size_ratio"], 1)
@@ -1311,6 +1313,8 @@ def _compress_drawers(args, palace_path, locked=None):
             print(
                 f"  Stored {len(compressed_entries)} compressed drawers in 'mempalace_closets' collection."
             )
+        except PalaceIdentityError:
+            raise
         except Exception as e:
             print(f"  Error storing compressed drawers: {e}")
             sys.exit(1)
