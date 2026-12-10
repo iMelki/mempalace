@@ -404,8 +404,12 @@ def test_hold_that_cannot_be_written_stops_the_purge_before_any_delete(tmp_path,
     )
     before = copy.deepcopy(collection.rows)
 
-    def refuse(*args, **kwargs):
-        raise OSError("disk refused the hold")
+    real_write = write_receipts_module._atomic_write_json
+
+    def refuse(path, *args, **kwargs):
+        if str(path).endswith(".hold"):
+            raise OSError("disk refused the hold")
+        return real_write(path, *args, **kwargs)
 
     monkeypatch.setattr(write_receipts_module, "_atomic_write_json", refuse)
 
@@ -765,3 +769,167 @@ def test_miner_rollback_never_reinserts_a_row_whose_delete_was_not_attempted(tmp
 
     assert vanished
     assert vanished[0] not in collection.rows  # never reinserted by any path
+
+
+class _Crash(BaseException):
+    """A process death: not an Exception, so no handler in the purge runs."""
+
+
+def _rollback(store, collection, baseline, snapshot, recovery_path):
+    recovery = write_receipts_module._load_rewrite_recovery(
+        recovery_path, expected_source_identity=baseline["source"]["identity"]
+    )
+    with _managed_write_scope(store):
+        return write_receipts_module.rollback_managed_source_rows(
+            collection,
+            snapshot,
+            recovery_path=recovery_path,
+            collection_name="drawers",
+            source_identity=baseline["source"]["identity"],
+            receipt_id=recovery.receipt_id,
+        )
+
+
+def test_row_that_vanishes_in_the_pre_delete_read_is_never_reinserted(tmp_path, monkeypatch):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path
+    )
+    real_rows = write_receipts_module._collection_rows_for_ids
+    state = {"armed": True}
+
+    def vanishing_rows(coll, ids, **kw):
+        if state["armed"] and list(ids) == ["row-1"] and kw.get("include_embeddings"):
+            state["armed"] = False
+            coll.rows.pop("row-1")  # a validated row disappears in the pre-delete read
+        return real_rows(coll, ids, **kw)
+
+    monkeypatch.setattr(write_receipts_module, "_collection_rows_for_ids", vanishing_rows)
+
+    with pytest.raises(ReceiptRecoveryError, match="disappeared before conditional deletion"):
+        _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+    assert collection.delete_arguments == []
+
+    with pytest.raises(Exception):  # the snapshot readback cannot pass without row-1
+        _rollback(store, collection, baseline, snapshot, recovery_path)
+
+    assert "row-1" not in collection.rows  # nothing was reinserted
+    assert recovery_path.exists()  # and recovery stays pending
+
+
+def test_purge_plan_that_cannot_be_written_stops_the_purge_before_any_delete(tmp_path, monkeypatch):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path
+    )
+    real_write = write_receipts_module._atomic_write_json
+
+    def write(path, *args, **kwargs):
+        if str(path).endswith(".purge-record"):
+            raise OSError("record refused")
+        return real_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(write_receipts_module, "_atomic_write_json", write)
+
+    with pytest.raises(ReceiptRecoveryError, match="could not record the purge plan"):
+        _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+
+    assert collection.delete_arguments == []
+    collection.rows.pop("row-2")  # a row then vanishes; with no record, rollback must refuse
+    with pytest.raises(ReceiptRecoveryError, match="record is missing"):
+        _rollback(store, collection, baseline, snapshot, recovery_path)
+    assert "row-2" not in collection.rows
+
+
+def test_attempt_record_that_cannot_be_updated_makes_restoration_refuse(tmp_path, monkeypatch):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path
+    )
+    real_delete = collection.delete
+    real_write = write_receipts_module._atomic_write_json
+    state = {"calls": 0}
+
+    def delete(*, ids=None, where=None, where_document=None):
+        state["calls"] += 1
+        if state["calls"] == 2:
+            collection.rows.pop("row-2")  # a later row that was never attempted vanishes
+            raise RuntimeError("store went away during the second delete")
+        return real_delete(ids=ids, where=where, where_document=where_document)
+
+    def write(path, *args, **kwargs):
+        if str(path).endswith(".purge-record") and state["calls"] >= 2:
+            raise OSError("record refused")
+        return real_write(path, *args, **kwargs)
+
+    collection.delete = delete
+    monkeypatch.setattr(write_receipts_module, "_atomic_write_json", write)
+
+    with pytest.raises(ReceiptRecoveryError, match="restore-failed"):
+        _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+    with pytest.raises(ReceiptRecoveryError, match="unreadable or unproven"):
+        _rollback(store, collection, baseline, snapshot, recovery_path)
+
+    assert "row-2" not in collection.rows  # restoration refused, nothing was reinserted
+
+
+def test_held_row_that_disappears_after_a_completed_purge_is_not_reinserted(tmp_path):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path, bare_first=True
+    )
+    deleted = _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+    assert deleted == ["row-1", "row-2"]
+    collection.rows.pop("row-0")  # the held row disappears; a later write then fails
+
+    with pytest.raises(Exception):  # rollback cannot verify the snapshot without it
+        _rollback(store, collection, baseline, snapshot, recovery_path)
+
+    assert "row-0" not in collection.rows  # a held row is not in the purge record
+    assert "row-1" in collection.rows and "row-2" in collection.rows  # planned rows are restored
+
+
+def test_crash_between_the_record_and_the_first_delete_restores_only_recorded_ids(
+    tmp_path, monkeypatch
+):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path, bare_first=True
+    )
+
+    def crash(*args, **kwargs):
+        raise _Crash()
+
+    monkeypatch.setattr(write_receipts_module, "_delete_collection_row_by_id", crash)
+    with pytest.raises(_Crash):
+        _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+    monkeypatch.undo()
+    # After the "restart": the held row disappeared and an unplanned vanishing must not be
+    # papered over by reinserting it.
+    collection.rows.pop("row-0")
+    reopened = ReceiptStore(store.palace_path)
+
+    with _managed_write_scope(reopened):
+        with pytest.raises(Exception):
+            reopened.reconcile_pending_rewrites(
+                {"drawers": collection}, source_identity=baseline["source"]["identity"]
+            )
+
+    assert "row-0" not in collection.rows
+    assert recovery_path.exists()
+
+
+def test_corrupt_hold_refuses_the_rolled_back_marking(tmp_path, monkeypatch):
+    store, collection, kwargs, second_run, colliding, legacy_row = _collision_setup(tmp_path)
+
+    def corrupt_hold_then_fail(*args, **kw):
+        hold = next(iter(store.recoveries_dir.glob("*/*.hold")))
+        hold.write_text("{not json", encoding="utf-8")
+        raise RuntimeError("readback failed after the upsert")
+
+    monkeypatch.setattr(
+        write_receipts_module, "_verify_managed_write_readback", corrupt_hold_then_fail
+    )
+
+    with pytest.raises(Exception):
+        process_file(receipt_run=second_run, **kwargs)
+
+    # The corrupt hold refused the rollback before any row was touched, and recovery stays
+    # pending instead of the marking being silently skipped.
+    assert collection.rows[colliding][0] != legacy_row[0]
+    assert list(store.recoveries_dir.glob("*/*.json"))
