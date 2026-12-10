@@ -1038,6 +1038,15 @@ class ReceiptStore:
                     collection_name=name,
                 )
 
+        # Every collection's restore set is worked out (and may refuse) before ANY collection
+        # is mutated, so a refusal on a later collection cannot follow a partial restore.
+        restore_sets = {
+            (recovery.path, name): _restore_ids_for(recovery, name)
+            for action, recovery in plans
+            if action == "restore"
+            for name in recovery.snapshots
+        }
+
         outcomes = []
         for action, recovery in plans:
             if action == "commit":
@@ -1046,7 +1055,7 @@ class ReceiptStore:
                 for name, snapshot in recovery.snapshots.items():
                     collection = collections[name]
                     capability = restore_capabilities[(recovery.path, name)]
-                    restore_ids = _restore_ids_for(recovery, name)  # may refuse before mutation
+                    restore_ids = restore_sets[(recovery.path, name)]
                     _delete_validated_collection_rows(collection, capability)
                     _restore_missing_managed_source_rows(collection, snapshot, only_ids=restore_ids)
                     _verify_restored_snapshot(
@@ -1606,6 +1615,19 @@ def purge_managed_source_snapshot(
     source_aliases: Iterable[Union[str, os.PathLike]] = (),
 ) -> list[str]:
     """Conditionally delete one exact snapshot under durable recovery authority."""
+    if not isinstance(recovery_path, Path):
+        recovery_path = Path(recovery_path)
+    # Before even the first validation read can fail, mark the purge started and write an
+    # explicit empty plan: a row that vanishes in that validation is then never reinserted.
+    started_recovery = _load_rewrite_recovery(
+        recovery_path, expected_source_identity=source_identity
+    )
+    _begin_purge(
+        recovery_path,
+        receipt_id=started_recovery.receipt_id,
+        source_identity=source_identity,
+        collection_name=collection_name,
+    )
     capability = _validate_managed_source_snapshot_current(
         collection,
         snapshot,
@@ -2816,15 +2838,45 @@ def _restore_failed_path(recovery_path: Path) -> Path:
     return recovery_path.with_name(recovery_path.name + ".restore-failed")
 
 
-_PURGE_RECORD_SCHEMA = "mempalace-purge-record/v1"
+_PURGE_RECORD_SCHEMA = "mempalace-purge-record/v2"
+_PURGE_PROGRESS_SCHEMA = "mempalace-purge-progress/v1"
 # In-process memory of purges that began through the guarded path, keyed by recovery path:
-# "started" until the purge record is proven written, "unverified" when an update to it
-# failed. A recovery listed here never falls back to restoring every missing row.
+# "started" until proven, "unverified" when a purge-state write failed or was not proven.
+# The same facts are also kept on disk (the marker files below), and the disk wins: a fresh
+# process refuses exactly where this one would.
 _PURGE_STATE: dict[str, str] = {}
 
 
 def _purge_record_path(recovery_path: Path) -> Path:
     return recovery_path.with_name(recovery_path.name + ".purge-record")
+
+
+def _purge_marker_path(recovery_path: Path) -> Path:
+    """Exists once a guarded purge began for this recovery: its record must then exist."""
+    return recovery_path.with_name(recovery_path.name + ".purge-started")
+
+
+def _purge_unverified_path(recovery_path: Path) -> Path:
+    """Exists once any purge-state write failed or was not proven: restoration refuses."""
+    return recovery_path.with_name(recovery_path.name + ".purge-unverified")
+
+
+def _purge_progress_path(recovery_path: Path, collection_name: str) -> Path:
+    return recovery_path.with_name(f"{recovery_path.name}.purge-progress.{collection_name}")
+
+
+def _touch_marker(path: Path, receipt_id: str) -> bool:
+    try:
+        path.write_text(receipt_id, encoding="utf-8")
+        return path.read_text(encoding="utf-8") == receipt_id
+    except OSError:
+        return False
+
+
+def _mark_purge_unverified(recovery_path: Path, receipt_id: str) -> None:
+    """Remember, in memory and on disk, that this purge's state cannot be trusted."""
+    _PURGE_STATE[str(recovery_path)] = "unverified"
+    _touch_marker(_purge_unverified_path(recovery_path), receipt_id)
 
 
 def _read_purge_record(path: Path, *, receipt_id: str, source_identity: str) -> tuple[str, dict]:
@@ -2846,91 +2898,167 @@ def _read_purge_record(path: Path, *, receipt_id: str, source_identity: str) -> 
         return "invalid", {}
     entries = {}
     for name, entry in record["collections"].items():
-        if not isinstance(entry, dict) or not isinstance(entry.get("planned"), list):
+        if (
+            not isinstance(entry, dict)
+            or entry.get("state") not in {"started", "planned"}
+            or not isinstance(entry.get("planned"), list)
+            or not all(isinstance(item_id, str) for item_id in entry["planned"])
+        ):
             return "invalid", {}
-        attempted = entry.get("attempted")
-        if attempted is not None and not isinstance(attempted, list):
-            return "invalid", {}
-        if not all(isinstance(i, str) for i in entry["planned"] + (attempted or [])):
-            return "invalid", {}
-        entries[name] = {"planned": list(entry["planned"]), "attempted": attempted}
+        entries[name] = {"state": entry["state"], "planned": list(entry["planned"])}
     return "ok", entries
 
 
-def _write_purge_record(
-    capability: _ManagedPurgeCapability,
+def _write_purge_entry(
+    recovery_path: Path,
     *,
+    receipt_id: str,
+    source_identity: str,
+    collection_name: str,
+    state: str,
     planned: Sequence[str],
-    attempted: Optional[Sequence[str]],
 ) -> bool:
     """Write this collection's entry, read it back, and say whether it is proven.
 
-    ``planned`` are the ids the purge is about to delete (an explicit empty list is a
-    record too); ``attempted`` is None until a failed purge narrows it to the deletes it
-    actually started. Never raises: the caller decides what an unproven write means.
+    ``state`` is ``"started"`` (an explicit empty plan: nothing is to be restored) or
+    ``"planned"`` (the ids about to be deleted, in deletion order). A failed or unproven
+    write marks the purge unverified, in memory and on disk, before returning False.
+    Never raises.
     """
-    path = _purge_record_path(capability.recovery_path)
-    entry = {
-        "planned": sorted(planned),
-        "attempted": None if attempted is None else sorted(attempted),
+    path = _purge_record_path(recovery_path)
+    entry = {"state": state, "planned": list(planned)}
+    proven = False
+    try:
+        status, collections = _read_purge_record(
+            path, receipt_id=receipt_id, source_identity=source_identity
+        )
+        if status != "invalid":
+            collections[collection_name] = entry
+            record = {
+                "schema": _PURGE_RECORD_SCHEMA,
+                "receipt_id": receipt_id,
+                "source_identity": source_identity,
+                "collections": collections,
+            }
+            _atomic_write_json(path, record, immutable=False)
+            status, stored = _read_purge_record(
+                path, receipt_id=receipt_id, source_identity=source_identity
+            )
+            proven = status == "ok" and stored.get(collection_name) == entry
+    except Exception:  # noqa: BLE001 - an unproven write is handled below
+        proven = False
+    if not proven:
+        _mark_purge_unverified(recovery_path, receipt_id)
+    return proven
+
+
+def _write_purge_progress(
+    recovery_path: Path,
+    *,
+    receipt_id: str,
+    source_identity: str,
+    collection_name: str,
+    started: int,
+) -> bool:
+    """Durably record that the first ``started`` planned deletes have begun (or may have)."""
+    record = {
+        "schema": _PURGE_PROGRESS_SCHEMA,
+        "receipt_id": receipt_id,
+        "source_identity": source_identity,
+        "collection": collection_name,
+        "started": started,
     }
     try:
-        state, collections = _read_purge_record(
-            path, receipt_id=capability.receipt_id, source_identity=capability.source_identity
+        _atomic_write_json(
+            _purge_progress_path(recovery_path, collection_name), record, immutable=False
         )
-        if state == "invalid":
-            return False
-        collections[capability.collection_name] = entry
-        record = {
-            "schema": _PURGE_RECORD_SCHEMA,
-            "receipt_id": capability.receipt_id,
-            "source_identity": capability.source_identity,
-            "collections": collections,
-        }
-        _atomic_write_json(path, record, immutable=False)
-        state, stored = _read_purge_record(
-            path, receipt_id=capability.receipt_id, source_identity=capability.source_identity
-        )
-    except Exception:  # noqa: BLE001 - the caller treats False as unproven
+    except Exception:  # noqa: BLE001
+        _mark_purge_unverified(recovery_path, receipt_id)
         return False
-    return state == "ok" and stored.get(capability.collection_name) == entry
+    return True
+
+
+def _read_purge_progress(recovery: ManagedRewriteRecovery, collection_name: str) -> Optional[int]:
+    record = _read_json_record(_purge_progress_path(recovery.path, collection_name))
+    started = None if record is None else record.get("started")
+    if (
+        record is None
+        or record.get("schema") != _PURGE_PROGRESS_SCHEMA
+        or record.get("receipt_id") != recovery.receipt_id
+        or record.get("source_identity") != recovery.source_identity
+        or record.get("collection") != collection_name
+        or not isinstance(started, int)
+        or isinstance(started, bool)
+        or started < 0
+    ):
+        return None
+    return started
+
+
+def _begin_purge(
+    recovery_path: Path,
+    *,
+    receipt_id: str,
+    source_identity: str,
+    collection_name: str,
+) -> None:
+    """Write-ahead, before anything (even the first validation read) can fail.
+
+    Marks the purge started in memory and on disk, then writes and reads back an explicit
+    empty plan. If any of that cannot be proven the purge refuses and stays unverified.
+    """
+    _PURGE_STATE[str(recovery_path)] = "started"
+    if not _touch_marker(_purge_marker_path(recovery_path), receipt_id) or not _write_purge_entry(
+        recovery_path,
+        receipt_id=receipt_id,
+        source_identity=source_identity,
+        collection_name=collection_name,
+        state="started",
+        planned=[],
+    ):
+        _mark_purge_unverified(recovery_path, receipt_id)
+        raise ReceiptRecoveryError("could not record the purge start; nothing was deleted")
 
 
 def _restore_ids_for(recovery: ManagedRewriteRecovery, collection_name: str) -> Optional[set[str]]:
     """The only ids a rollback or reconciliation may reinsert for one collection.
 
-    The set comes from the write-ahead purge record: the deletes a failed purge actually
-    attempted, else the deletes it planned (an explicit empty set restores nothing). A
-    record that is invalid, or missing for a purge that began in this process, refuses.
+    The set comes from the write-ahead purge record and the per-row progress file: the
+    planned deletes whose attempt began (an explicit empty record restores nothing). It
+    refuses when the purge is unverified (in memory or on disk), when the record or its
+    progress is missing, unreadable or bound elsewhere, or when a purge began (marker on
+    disk, or in this process) without a record.
 
-    ``None`` (restore every missing baseline row) is returned only when no purge ever ran
-    through the guarded path for this recovery and none is in progress here: a recovery
-    whose rows were removed by something other than the purge (the manual-deletion
-    recovery tests) or one written before purge records existed. A purged source is
-    never restored by that fallback.
+    ``None`` (restore every missing baseline row) is returned only when no guarded purge
+    ever touched this recovery and none is in progress: rows removed by something other
+    than the purge (the manual-deletion recovery tests), or a recovery written before
+    purge records existed. A purged source is never restored by that fallback.
     """
     key = str(recovery.path)
+    refuse = ReceiptRecoveryError(
+        "the purge state is unverified, missing or unreadable; restoration refused, "
+        "recovery remains pending"
+    )
+    if _PURGE_STATE.get(key) == "unverified" or _purge_unverified_path(recovery.path).exists():
+        raise refuse
     state, collections = _read_purge_record(
         _purge_record_path(recovery.path),
         receipt_id=recovery.receipt_id,
         source_identity=recovery.source_identity,
     )
-    if state == "invalid" or _PURGE_STATE.get(key) == "unverified":
-        raise ReceiptRecoveryError(
-            "the purge record is unreadable or unproven; restoration refused, "
-            "recovery remains pending"
-        )
+    if state == "invalid":
+        raise refuse
     if state == "absent":
-        if key in _PURGE_STATE:
-            raise ReceiptRecoveryError(
-                "a purge began but its record is missing; restoration refused, "
-                "recovery remains pending"
-            )
+        if key in _PURGE_STATE or _purge_marker_path(recovery.path).exists():
+            raise refuse
         return None
+    ids: set[str] = set()
     entry = collections.get(collection_name)
-    ids = set()
-    if entry is not None:
-        ids = set(entry["attempted"] if entry["attempted"] is not None else entry["planned"])
+    if entry is not None and entry["state"] == "planned":
+        started = _read_purge_progress(recovery, collection_name)
+        if started is None or started > len(entry["planned"]):
+            raise refuse
+        ids = set(entry["planned"][:started])
     # A held legacy row that an output replaced is restored from its recorded snapshot, so
     # its id is restorable too; a hold that exists but cannot be read refuses.
     hold_path = _purge_hold_path(recovery.path)
@@ -2939,10 +3067,7 @@ def _restore_ids_for(recovery: ManagedRewriteRecovery, collection_name: str) -> 
             hold_path, receipt_id=recovery.receipt_id, source_identity=recovery.source_identity
         )
         if not holds:
-            raise ReceiptRecoveryError(
-                "the purge hold is corrupt or unbound; restoration refused, "
-                "recovery remains pending"
-            )
+            raise refuse
         replaced = (holds.get(collection_name) or {}).get("replaced_by_output") or {}
         ids |= {
             item_id
@@ -3283,13 +3408,6 @@ def _purge_validated_rows(
     ):
         raise ReceiptRecoveryError("purge capability snapshot authority is invalid")
 
-    if forward:
-        # Write-ahead, before the pre-delete read can raise: an explicit empty plan, so a
-        # failure from here on restores nothing it did not record.
-        _PURGE_STATE[str(capability.recovery_path)] = "started"
-        if not _write_purge_record(capability, planned=[], attempted=[]):
-            raise ReceiptRecoveryError("could not record the purge plan; nothing was deleted")
-
     planned: list[tuple[_ValidatedCollectionRow, dict]] = []
     held: list[str] = []
     for expected in capability.rows:
@@ -3314,8 +3432,22 @@ def _purge_validated_rows(
             planned.append((expected, where))
     if held:
         _publish_purge_hold(capability, held)
-    if forward and not _write_purge_record(
-        capability, planned=[row.item_id for row, _ in planned], attempted=None
+    if forward and not (
+        _write_purge_entry(
+            capability.recovery_path,
+            receipt_id=capability.receipt_id,
+            source_identity=capability.source_identity,
+            collection_name=capability.collection_name,
+            state="planned",
+            planned=[row.item_id for row, _ in planned],
+        )
+        and _write_purge_progress(
+            capability.recovery_path,
+            receipt_id=capability.receipt_id,
+            source_identity=capability.source_identity,
+            collection_name=capability.collection_name,
+            started=0,
+        )
     ):
         raise ReceiptRecoveryError("could not record the purge plan; nothing was deleted")
 
@@ -3324,6 +3456,16 @@ def _purge_validated_rows(
     try:
         for expected, where in planned:
             attempted.append(expected)
+            if forward and not _write_purge_progress(
+                capability.recovery_path,
+                receipt_id=capability.receipt_id,
+                source_identity=capability.source_identity,
+                collection_name=capability.collection_name,
+                started=len(attempted),
+            ):
+                raise ReceiptRecoveryError(
+                    "could not record the delete attempt; the row was not deleted"
+                )
             _delete_collection_row_by_id(collection, {"ids": [expected.item_id], "where": where})
             survivor = _collection_rows_for_ids(collection, [expected.item_id], require_all=False)
             if expected.item_id in survivor:
@@ -3333,16 +3475,7 @@ def _purge_validated_rows(
                 )
             deleted.append(expected.item_id)
     except Exception as exc:
-        recorded_attempts = not forward or _write_purge_record(
-            capability,
-            planned=[row.item_id for row, _ in planned],
-            attempted=[row.item_id for row in attempted],
-        )
-        if forward and not recorded_attempts:
-            _PURGE_STATE[str(capability.recovery_path)] = "unverified"
         unverified = _unverified_captured_rows(collection, attempted, capability.rows)
-        if not recorded_attempts and not unverified:
-            unverified = [row.item_id for row in attempted] or ["(attempted-delete record)"]
         if not unverified:
             note = (
                 f"purge failed after {len(deleted)} delete(s); every captured row was restored "

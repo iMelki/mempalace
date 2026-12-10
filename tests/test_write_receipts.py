@@ -281,7 +281,7 @@ def _seed_receipted_recovery_source(tmp_path):
     return palace, store, collection, source_locator, baseline, snapshot
 
 
-def _begin_recovery_rewrite(store, source_locator, baseline, snapshot):
+def _begin_recovery_rewrite(store, source_locator, baseline, snapshot, extra_snapshots=None):
     run = store.create_run(caller="test-runner", mode="test", config={"fixture": 2})
     source_hash = sha256_bytes(b"replacement source")
     session = store.begin_source(
@@ -296,7 +296,7 @@ def _begin_recovery_rewrite(store, source_locator, baseline, snapshot):
     session.supersede(baseline, reason="test-rewrite")
     recovery_path = store.prepare_rewrite_recovery(
         session=session,
-        snapshots={"drawers": snapshot},
+        snapshots={"drawers": snapshot, **(extra_snapshots or {})},
         source_file=source_locator,
         local_path=False,
         previous_receipt=baseline,
