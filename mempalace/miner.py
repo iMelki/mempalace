@@ -1338,15 +1338,6 @@ def _persist_file_chunks(
                     source_identity=receipt.source["identity"],
                     local_path=True,
                     source_aliases=source_aliases,
-                    # A held legacy row at one of these ids would be overwritten by the
-                    # rewrite; the purge refuses the source before it deletes anything.
-                    output_ids=[
-                        f"drawer_{wing}_{room}_"
-                        + hashlib.sha256(
-                            (source_file + str(c["chunk_index"])).encode()
-                        ).hexdigest()[:24]
-                        for c in chunks
-                    ],
                 )
                 incomplete_purge = None
                 mutated.append(("drawers", collection, drawer_snapshot))

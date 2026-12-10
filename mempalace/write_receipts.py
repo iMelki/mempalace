@@ -1601,13 +1601,8 @@ def purge_managed_source_snapshot(
     source_identity: str,
     local_path: bool = True,
     source_aliases: Iterable[Union[str, os.PathLike]] = (),
-    output_ids: Iterable[str] = (),
 ) -> list[str]:
-    """Conditionally delete one exact snapshot under durable recovery authority.
-
-    ``output_ids`` are the ids the rewrite will write next; a held legacy row with one of
-    them is refused before anything is deleted.
-    """
+    """Conditionally delete one exact snapshot under durable recovery authority."""
     capability = _validate_managed_source_snapshot_current(
         collection,
         snapshot,
@@ -1618,7 +1613,7 @@ def purge_managed_source_snapshot(
         local_path=local_path,
         source_aliases=source_aliases,
     )
-    deleted, held = _purge_validated_rows(collection, capability, output_ids=output_ids)
+    deleted, held = _purge_validated_rows(collection, capability)
     remaining = [
         item_id
         for item_id in _managed_source_row_ids(
@@ -1725,19 +1720,15 @@ def write_receipted_collection_batch(
     ):
         raise ReceiptIdentityError("managed collection embeddings must align with ids")
 
-    held_here = _held_ids_of_session(session, collection_name)
-    if held_here & set(ids):
-        raise ReceiptRecoveryError(
-            "a held legacy row has the same id as an output of this rewrite; "
-            f"write refused (ids={sorted(held_here & set(ids))})"
-        )
-
     existing_rows = _assert_managed_write_ids_owned_by_source(
         collection,
         list(ids),
         canonical_source=canonical,
         source_identity=session.source["identity"],
         local_path=local_path,
+    )
+    _mark_held_rows_replaced_by_output(
+        session, collection_name, list(ids), existing_rows=existing_rows
     )
 
     stamped = []
@@ -2768,21 +2759,24 @@ def _row_matches_capture(
 
 def _unverified_captured_rows(
     collection: Any,
-    captured: Sequence[_ValidatedCollectionRow],
+    restore: Sequence[_ValidatedCollectionRow],
+    capture: Sequence[_ValidatedCollectionRow],
 ) -> list[str]:
-    """Put back captured rows that are missing, then read EVERY captured row back.
+    """Re-add the rows whose delete was attempted, then read the WHOLE capture back.
 
-    A missing row is re-added; a row that is present is never overwritten, so a same-id
-    replacement by another writer is left alone but still counts against the proof.
-    Returns the ids that do not read back equal to their capture; empty means the
-    collection holds exactly the captured rows again.
+    Only rows in ``restore`` (a delete was started for them) are ever re-added, and only
+    when missing. A row whose delete was never attempted, and any held row, is never
+    inserted: if it is missing or differs from its capture it fails the readback, because
+    this purge did not remove it and cannot vouch for it. A same-id row present with other
+    content is left alone but also fails. Returns the ids that do not read back equal to
+    their capture; empty means the collection holds exactly the captured rows again.
     """
-    ids = [row.item_id for row in captured]
+    ids = [row.item_id for row in capture]
     try:
         current = _collection_rows_for_ids(
             collection, ids, require_all=False, include_embeddings=True
         )
-        missing = [row for row in captured if row.item_id not in current]
+        missing = [row for row in restore if row.item_id not in current]
         if missing:
             kwargs: dict[str, Any] = {
                 "ids": [row.item_id for row in missing],
@@ -2799,7 +2793,7 @@ def _unverified_captured_rows(
         return ids
     return [
         row.item_id
-        for row in captured
+        for row in capture
         if row.item_id not in after or not _row_matches_capture(after[row.item_id], row)
     ]
 
@@ -2852,6 +2846,23 @@ def _read_purge_hold(path: Path, *, receipt_id: str, source_identity: str) -> di
     return entries
 
 
+def _store_hold_collections(
+    path: Path,
+    *,
+    receipt_id: str,
+    source_identity: str,
+    collections: Mapping[str, Any],
+) -> None:
+    record = {
+        "schema": _HOLD_SCHEMA,
+        "receipt_id": receipt_id,
+        "source_identity": source_identity,
+        "collections": dict(collections),
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _atomic_write_json(path, record, immutable=False)
+
+
 def _publish_purge_hold(
     capability: _ManagedPurgeCapability,
     item_ids: Sequence[str],
@@ -2871,15 +2882,13 @@ def _publish_purge_hold(
         "reason": "row has no enforceable version pin; recorded, skipped, never deleted",
         "item_ids": sorted(item_ids),
     }
-    record = {
-        "schema": _HOLD_SCHEMA,
-        "receipt_id": capability.receipt_id,
-        "source_identity": capability.source_identity,
-        "collections": collections,
-        "recorded_at": datetime.now(timezone.utc).isoformat(),
-    }
     try:
-        _atomic_write_json(path, record, immutable=False)
+        _store_hold_collections(
+            path,
+            receipt_id=capability.receipt_id,
+            source_identity=capability.source_identity,
+            collections=collections,
+        )
     except Exception as exc:  # noqa: BLE001
         raise ReceiptRecoveryError("could not record the purge hold; nothing was deleted") from exc
     stored = _read_purge_hold(
@@ -2889,10 +2898,68 @@ def _publish_purge_hold(
         raise ReceiptRecoveryError("the purge hold did not read back; nothing was deleted")
 
 
+def _mark_held_rows_replaced_by_output(
+    session: SourceWriteReceiptSession,
+    collection_name: str,
+    ids: Sequence[str],
+    *,
+    existing_rows: Mapping[str, tuple[str, dict, Optional[tuple[Any, ...]]]],
+) -> None:
+    """Record, before the upsert, each held legacy row this batch is about to replace.
+
+    A held row whose id equals an output id of the same source is not refused: the upsert
+    replaces it and finalization verifies it as the new output. Ownership by this source
+    was already enforced by the caller (another source's row at that id still refuses the
+    write). Here the row must still equal its durable snapshot row, and its full snapshot
+    is written to the hold record, marked ``replaced-by-output`` so a backfill does not
+    count it, and read back before anything is written.
+    """
+    identity = session.source["identity"]
+    recovery_path = session.store._recovery_path(identity, session.receipt_id)
+    path = _purge_hold_path(recovery_path)
+    collections = _read_purge_hold(path, receipt_id=session.receipt_id, source_identity=identity)
+    entry = collections.get(collection_name)
+    colliding = sorted(set(ids) & set(entry["item_ids"])) if entry else []
+    if not colliding:
+        return
+    recovery = _load_rewrite_recovery(recovery_path, expected_source_identity=identity)
+    snapshot = recovery.snapshots[collection_name]
+    index_by_id = {item_id: index for index, item_id in enumerate(snapshot.ids)}
+    replaced = dict(entry.get("replaced_by_output") or {})
+    for item_id in colliding:
+        row = existing_rows.get(item_id)
+        index = index_by_id.get(item_id)
+        if row is None or index is None or not _row_matches_snapshot(row, snapshot, index):
+            raise ReceiptRecoveryError(
+                "a held legacy row changed before this rewrite replaced it; write refused"
+            )
+        replaced[item_id] = {
+            "state": "replaced-by-output",
+            "source_file": row[1].get("source_file"),
+            "document": row[0],
+            "metadata": dict(row[1]),
+            "embedding": None if row[2] is None else [float(value) for value in row[2]],
+        }
+    entry = {**entry, "replaced_by_output": replaced}
+    collections[collection_name] = entry
+    try:
+        _store_hold_collections(
+            path, receipt_id=session.receipt_id, source_identity=identity, collections=collections
+        )
+        stored = _read_purge_hold(path, receipt_id=session.receipt_id, source_identity=identity)
+        stored_replaced = stored.get(collection_name, {}).get("replaced_by_output") or {}
+    except Exception as exc:  # noqa: BLE001
+        raise ReceiptRecoveryError(
+            "could not record the held rows being replaced; nothing was written"
+        ) from exc
+    if not set(colliding) <= set(stored_replaced):
+        raise ReceiptRecoveryError("the replaced-row record did not read back; nothing was written")
+
+
 def _record_restore_failure(
     capability: _ManagedPurgeCapability,
     item_ids: Sequence[str],
-) -> None:
+) -> bool:
     """A restore-failed record is a different kind from a legacy-skip hold."""
     record = {
         "schema": _RESTORE_FAILED_SCHEMA,
@@ -2906,30 +2973,24 @@ def _record_restore_failure(
         _atomic_write_json(_restore_failed_path(capability.recovery_path), record, immutable=False)
     except Exception:  # noqa: BLE001 - the error raised next is the primary signal
         _LOGGER.warning("could not write restore-failed record for %s", capability.receipt_id)
-
-
-def _held_ids_of_session(session: SourceWriteReceiptSession, collection_name: str) -> set[str]:
-    """Ids this rewrite's purge held, from its bound hold record (none if there is none)."""
-    entry = _read_purge_hold(
-        _purge_hold_path(
-            session.store._recovery_path(session.source["identity"], session.receipt_id)
-        ),
-        receipt_id=session.receipt_id,
-        source_identity=session.source["identity"],
-    ).get(collection_name)
-    return set(entry["item_ids"]) if entry else set()
+        return False
+    return True
 
 
 def _verified_held_ids(
     recovery: ManagedRewriteRecovery,
     collection_name: str,
     collection: Any,
+    *,
+    outputs: Iterable[str] = (),
 ) -> set[str]:
     """Held ids that finalization may exempt, each re-proved against its snapshot row.
 
     The ids must come from the bound hold record and name only unpinnable rows of the
     durable snapshot, and every one must still read back equal to that snapshot row. A
-    missing or replaced held row raises.
+    missing or replaced held row raises. A held id that is a committed output id is never
+    exempt: it is dropped from the set here, and the normal check proves it is the new
+    output (so a replaced row still equal to its legacy snapshot fails there).
     """
     if _restore_failed_path(recovery.path).exists():
         raise ReceiptRecoveryError("a restore-failed record exists; recovery remains required")
@@ -2943,9 +3004,10 @@ def _verified_held_ids(
     snapshot = recovery.snapshots[collection_name]
     if entry["snapshot_digest"] != _snapshot_payload(snapshot)["manifest_digest"]:
         raise ReceiptRecoveryError("purge hold is not bound to the recovery snapshot")
-    held = set(entry["item_ids"])
+    all_held = set(entry["item_ids"])
+    held = all_held - set(outputs)
     index_by_id = {item_id: index for index, item_id in enumerate(snapshot.ids)}
-    if not held <= set(index_by_id):
+    if not all_held <= set(index_by_id):
         raise ReceiptRecoveryError("purge hold names a row outside the durable snapshot")
     rows = _collection_rows_for_ids(
         collection, sorted(held), require_all=False, include_embeddings=True
@@ -2978,8 +3040,6 @@ def _delete_validated_collection_rows(
 def _purge_validated_rows(
     collection: Any,
     capability: _ManagedPurgeCapability,
-    *,
-    output_ids: Iterable[str] = (),
 ) -> tuple[list[str], list[str]]:
     """Consume private recovery authority using ID+version-pin deletes, all or nothing.
 
@@ -2989,8 +3049,9 @@ def _purge_validated_rows(
     read. A row whose version the store cannot enforce (no version metadata, or a content
     hash that is not the hash of its document) is held: its id is durably recorded, bound
     to this rewrite, before anything is deleted, and the row is skipped. The purge then
-    returns ``(deleted_ids, held_ids)`` instead of failing the source. A held id that is
-    also an id the rewrite is about to write is refused before any mutation.
+    returns ``(deleted_ids, held_ids)`` instead of failing the source. A held row whose id
+    the rewrite later writes is replaced by that output (see
+    ``_mark_held_rows_replaced_by_output``) and is never exempted at finalization.
 
     If a delete fails, every captured row is read back after the restore. Only when all
     of them equal their capture is the original error re-raised as unchanged; otherwise
@@ -3040,18 +3101,14 @@ def _purge_validated_rows(
             held.append(expected.item_id)
         else:
             planned.append((expected, where))
-    collisions = sorted(set(held) & set(output_ids))
-    if collisions:
-        raise ReceiptRecoveryError(
-            "a held legacy row has the same id as an output this rewrite would write; "
-            f"source refused before any change (ids={collisions})"
-        )
     if held:
         _publish_purge_hold(capability, held)
 
     deleted: list[str] = []
+    attempted: list[_ValidatedCollectionRow] = []
     try:
         for expected, where in planned:
+            attempted.append(expected)
             _delete_collection_row_by_id(collection, {"ids": [expected.item_id], "where": where})
             survivor = _collection_rows_for_ids(collection, [expected.item_id], require_all=False)
             if expected.item_id in survivor:
@@ -3061,7 +3118,7 @@ def _purge_validated_rows(
                 )
             deleted.append(expected.item_id)
     except Exception as exc:
-        unverified = _unverified_captured_rows(collection, [row for row, _ in planned])
+        unverified = _unverified_captured_rows(collection, attempted, capability.rows)
         if not unverified:
             note = (
                 f"purge failed after {len(deleted)} delete(s); every captured row was restored "
@@ -3071,11 +3128,16 @@ def _purge_validated_rows(
             if hasattr(exc, "add_note"):
                 exc.add_note(note)
             raise
-        _record_restore_failure(capability, unverified)
+        recorded = _record_restore_failure(capability, unverified)
+        outcome = (
+            "restore-failed record written"
+            if recorded
+            else "restore-failed record could NOT be written"
+        )
         raise ReceiptRecoveryError(
             f"restore-failed: purge failed after {len(deleted)} delete(s) and "
             f"{len(unverified)} captured row(s) did not read back equal (restore-unverified); "
-            f"restore-failed record written, recovery remains required: {exc}"
+            f"{outcome}, recovery remains required: {exc}"
         ) from exc
     return deleted, held
 
@@ -3206,12 +3268,9 @@ def _verify_committed_rewrite_state(
         represented = _represented_snapshot_source_ids(collection, recovery=recovery)
         # Legacy rows the purge held (recorded, never deleted) are not part of the
         # committed representation; every other extra row still fails the proof.
-        held_ids = _verified_held_ids(recovery, name, collection)
-        if held_ids & set(expected):
-            raise ReceiptRecoveryError(
-                "a held legacy row has the same id as a committed output; recovery remains required"
-            )
-        represented -= held_ids
+        # A held id that is also a committed output is never exempted; it is verified below
+        # as the new output like every other output row.
+        represented -= _verified_held_ids(recovery, name, collection, outputs=expected)
         if represented != set(expected):
             raise ReceiptRecoveryError(
                 "committed source representation does not exactly match COMPLETE"

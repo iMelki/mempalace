@@ -24,7 +24,9 @@ import mempalace.write_receipts as write_receipts_module
 from mempalace.miner import process_file
 from mempalace.write_receipts import (
     META_OUTPUT_CONTENT_HASH,
+    ReceiptConflictError,
     ReceiptRecoveryError,
+    ReceiptStore,
     purge_managed_source_snapshot,
     sha256_bytes,
     snapshot_managed_source_rows,
@@ -490,7 +492,8 @@ def test_rollback_reports_restore_failed_when_a_surviving_row_was_changed(tmp_pa
     assert recovery_path.exists()
 
 
-def test_held_row_with_the_id_of_a_generated_output_refuses_the_source_first(tmp_path):
+def _collision_setup(tmp_path, *, legacy_source=None):
+    """A mined source plus an unstamped legacy row sitting on a future output id."""
     project = tmp_path / "project"
     project.mkdir()
     source = project / "collide.md"
@@ -510,18 +513,154 @@ def test_held_row_with_the_id_of_a_generated_output_refuses_the_source_first(tmp
     process_file(receipt_run=first_run, **kwargs)
     old_chunks = len(collection.rows)
     canonical = next(iter(collection.rows.values()))[1]["source_file"]
-    # An unstamped legacy row that sits exactly on the id the rewrite will give chunk `old_chunks`.
     colliding = (
         "drawer_project_general_"
         + hashlib.sha256((canonical + str(old_chunks)).encode()).hexdigest()[:24]
     )
-    collection.rows[colliding] = ("legacy text", {"source_file": canonical})
+    legacy_row = (
+        "legacy text",
+        {"source_file": legacy_source or canonical, "wing": "project", "room": "general"},
+    )
+    collection.rows[colliding] = legacy_row
     source.write_text(_long_source_text("second", lines=300), encoding="utf-8")
-    before = copy.deepcopy(collection.rows)
     second_run = store.create_run(caller="test-runner", mode="test", config={"pipeline": "same"})
+    return store, collection, kwargs, second_run, colliding, legacy_row
 
-    with pytest.raises(ReceiptRecoveryError, match="same id as an output"):
+
+def test_held_row_with_a_generated_output_id_is_replaced_by_that_output(tmp_path):
+    """The normal re-mine of legacy drawers: the same source's row at an output id is replaced."""
+    store, collection, kwargs, second_run, colliding, legacy_row = _collision_setup(tmp_path)
+
+    drawers, _ = process_file(receipt_run=second_run, **kwargs)
+
+    assert drawers > 0
+    document, metadata = collection.rows[colliding]
+    assert "second" in document and document != legacy_row[0]
+    assert metadata.get("write_receipt_id")  # now a stamped output of the new receipt
+    holds = list(store.recoveries_dir.glob("*/*.hold"))
+    assert len(holds) == 1
+    entry = json.loads(holds[0].read_text(encoding="utf-8"))["collections"]["drawers"]
+    replaced = entry["replaced_by_output"][colliding]
+    assert replaced["state"] == "replaced-by-output"
+    assert replaced["document"] == legacy_row[0]  # the full legacy snapshot is on record
+    assert replaced["metadata"] == legacy_row[1]
+    assert replaced["source_file"] == legacy_row[1]["source_file"]
+
+
+def test_cross_source_collision_is_still_refused(tmp_path):
+    store, collection, kwargs, second_run, colliding, legacy_row = _collision_setup(
+        tmp_path, legacy_source="logical://some/other/source"
+    )
+    before = copy.deepcopy(collection.rows)
+
+    with pytest.raises(ReceiptConflictError, match="owned by another source"):
         process_file(receipt_run=second_run, **kwargs)
 
-    assert collection.rows == before  # nothing was deleted or written
-    assert colliding in collection.rows
+    assert collection.rows == before  # the other source's row and this source's rows are intact
+
+
+def test_failure_after_the_replacing_upsert_restores_the_legacy_snapshot(tmp_path, monkeypatch):
+    store, collection, kwargs, second_run, colliding, legacy_row = _collision_setup(tmp_path)
+    before = copy.deepcopy(collection.rows)
+
+    def fail_readback(*args, **kwargs):
+        # The upsert has already replaced the held row when this runs.
+        assert collection.rows[colliding][0] != legacy_row[0]
+        raise RuntimeError("readback failed after the upsert")
+
+    monkeypatch.setattr(write_receipts_module, "_verify_managed_write_readback", fail_readback)
+
+    with pytest.raises(RuntimeError, match="readback failed after the upsert"):
+        process_file(receipt_run=second_run, **kwargs)
+
+    assert collection.rows[colliding] == legacy_row  # restored exactly
+    assert collection.rows == before  # and read back: the whole source is as it was
+
+
+def test_replaced_held_row_that_finalize_sees_unchanged_fails_verification(tmp_path, monkeypatch):
+    store, collection, kwargs, second_run, colliding, legacy_row = _collision_setup(tmp_path)
+    real_finalize = ReceiptStore.finalize_rewrite_recovery
+
+    def stale_then_finalize(self, *args, **kw):
+        collection.rows[colliding] = legacy_row  # the replacement did not stick
+        return real_finalize(self, *args, **kw)
+
+    monkeypatch.setattr(ReceiptStore, "finalize_rewrite_recovery", stale_then_finalize)
+
+    with pytest.raises(ReceiptRecoveryError):
+        process_file(receipt_run=second_run, **kwargs)
+
+
+def test_a_held_id_that_is_a_committed_output_is_never_exempted(tmp_path):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path, bare_first=True
+    )
+    _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+    recovery = write_receipts_module._load_rewrite_recovery(
+        recovery_path, expected_source_identity=baseline["source"]["identity"]
+    )
+    collection.rows["row-0"] = ("the new output", {"source_file": source_locator})
+
+    exempt = write_receipts_module._verified_held_ids(
+        recovery, "drawers", collection, outputs=["row-0"]
+    )
+
+    assert exempt == set()  # not exempt, and its replacement is not mistaken for tampering
+
+
+def test_rollback_never_reinserts_a_row_whose_delete_was_not_attempted(tmp_path):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path
+    )
+    real_delete = collection.delete
+    state = {"calls": 0}
+
+    def delete(*, ids=None, where=None, where_document=None):
+        state["calls"] += 1
+        if state["calls"] == 2:
+            collection.rows.pop("row-2")  # a later, not yet attempted row vanishes
+            raise RuntimeError("store went away during the second delete")
+        return real_delete(ids=ids, where=where, where_document=where_document)
+
+    collection.delete = delete
+
+    with pytest.raises(ReceiptRecoveryError, match="restore-failed") as raised:
+        _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+
+    assert "row-2" not in collection.rows  # NOT reinserted
+    assert "row-0" in collection.rows  # the attempted delete was restored
+    assert "row-1" in collection.rows
+    assert "restore-failed record written" in str(raised.value)
+    record_path = recovery_path.with_name(recovery_path.name + ".restore-failed")
+    assert json.loads(record_path.read_text(encoding="utf-8"))["item_ids"] == ["row-2"]
+
+
+def test_restore_failed_error_does_not_claim_a_record_when_the_write_failed(tmp_path, monkeypatch):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _multi_row_source(
+        tmp_path
+    )
+    real_delete = collection.delete
+    real_write = write_receipts_module._atomic_write_json
+    state = {"calls": 0}
+
+    def delete(*, ids=None, where=None, where_document=None):
+        state["calls"] += 1
+        if state["calls"] == 2:
+            collection.rows["row-1"] = ("changed by another writer", collection.rows["row-1"][1])
+            raise RuntimeError("store went away during the second delete")
+        return real_delete(ids=ids, where=where, where_document=where_document)
+
+    def write(path, *args, **kwargs):
+        if str(path).endswith(".restore-failed"):
+            raise OSError("sidecar refused")
+        return real_write(path, *args, **kwargs)
+
+    collection.delete = delete
+    monkeypatch.setattr(write_receipts_module, "_atomic_write_json", write)
+
+    with pytest.raises(ReceiptRecoveryError, match="restore-failed") as raised:
+        _purge(store, collection, source_locator, baseline, snapshot, recovery_path)
+
+    assert "could NOT be written" in str(raised.value)
+    assert "record written" not in str(raised.value)
+    assert not recovery_path.with_name(recovery_path.name + ".restore-failed").exists()
