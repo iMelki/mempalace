@@ -523,7 +523,9 @@ def mine_palace_lock(palace_path, *, create: bool = True):
     close releases the lock; any retention policy is separate from locking.
     """
     lock_dir = os.path.join(os.path.expanduser("~"), ".mempalace", "locks")
-    os.makedirs(lock_dir, exist_ok=True)
+    # The lock directory is created only after the target is captured and validated: a
+    # missing target must be refused before anything exists, and creating the lock directory
+    # first would create a target that is, or lies under, that directory.
     if isinstance(palace_path, PalaceIdentity):
         identity = palace_path
     else:
@@ -538,6 +540,7 @@ def mine_palace_lock(palace_path, *, create: bool = True):
     identity.require_file_id()  # refuse before any lock file exists
     resolved = identity.path
     palace_key = lock_digest(identity.key)
+    os.makedirs(lock_dir, exist_ok=True)
     lock_path = os.path.join(lock_dir, f"mine_palace_{palace_key}.lock")
 
     lf = open(lock_path, "w")

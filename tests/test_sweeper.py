@@ -17,7 +17,12 @@ def _tree_snapshot(root):
         if path.is_dir():
             snapshot[rel] = "dir"
         else:
-            data = path.read_bytes()
+            try:
+                data = path.read_bytes()
+            except PermissionError:
+                # The holder's own lock file is byte-range locked on Windows.
+                snapshot[rel] = (path.stat().st_size, "locked")
+                continue
             snapshot[rel] = (len(data), hashlib.sha256(data).hexdigest())
     return snapshot
 
@@ -1097,9 +1102,14 @@ class TestSweeperManagedReplacement:
         assert result["per_file"][1]["represented"] == 0
 
     def test_busy_new_palace_has_no_chroma_or_receipt_side_effects(
-        self, mock_claude_jsonl, tmp_path
+        self, mock_claude_jsonl, tmp_path, monkeypatch
     ):
         """Regression guard: a sweep refused by a busy lock leaves the tree exactly as it was."""
+        # The lock directory lives under the home: put it inside the snapshot.
+        home = tmp_path / "home"
+        home.mkdir()
+        for var in ("HOME", "USERPROFILE"):
+            monkeypatch.setenv(var, str(home))
         from mempalace.palace import MineAlreadyRunning, mine_palace_lock
         from mempalace.sweeper import sweep
 
@@ -1108,6 +1118,7 @@ class TestSweeperManagedReplacement:
         with mine_palace_lock(palace_path):
             before = _tree_snapshot(tmp_path)
             assert "new-palace" in before
+            assert any(key.startswith("home/.mempalace/locks/") for key in before)
             with pytest.raises(MineAlreadyRunning):
                 sweep(str(mock_claude_jsonl), palace_path)
             # Same entries and same bytes: no chroma files, receipts, lock or temp leftovers.

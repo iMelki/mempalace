@@ -121,3 +121,47 @@ def test_dedup_cli_exits_1_for_a_missing_palace(tmp_path, capsys):
     assert exc.value.code == 1
     assert "no palace found" in capsys.readouterr().err
     _assert_nothing_created(tmp_path, missing)
+
+
+@pytest.fixture
+def clean_home(tmp_path, monkeypatch):
+    """A synthetic home with no ``.mempalace`` in it, so the lock directory does not exist."""
+    home = tmp_path / "home"
+    home.mkdir()
+    for var in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(var, str(home))
+    monkeypatch.setenv("HOMEDRIVE", os.path.splitdrive(str(home))[0] or "C:")
+    monkeypatch.setenv("HOMEPATH", os.path.splitdrive(str(home))[1] or str(home))
+    assert not (home / ".mempalace").exists()
+    return home
+
+
+@pytest.mark.parametrize("target", [("locks",), ()], ids=["target-is-lock-dir", "target-is-parent"])
+@pytest.mark.parametrize("via", ["lock", "exclusive_writer"])
+def test_missing_target_that_is_or_holds_the_lock_dir_is_refused(clean_home, target, via):
+    """Creating the lock directory first would create such a target and let the writer in."""
+    missing = clean_home.joinpath(".mempalace", *target)
+    with pytest.raises(PalaceNotFound):
+        if via == "lock":
+            with mine_palace_lock(str(missing), create=False):
+                pass
+        else:
+            with exclusive_palace_writer(str(missing), operation="test"):
+                pass
+    assert not missing.exists()
+    assert not (clean_home / ".mempalace").exists()
+    assert os.listdir(clean_home) == []
+
+
+@pytest.mark.parametrize("via", ["lock", "exclusive_writer"])
+def test_refused_unrelated_missing_target_leaves_no_lock_dir(clean_home, tmp_path, via):
+    missing = tmp_path / "elsewhere" / "palace"
+    with pytest.raises(PalaceNotFound):
+        if via == "lock":
+            with mine_palace_lock(str(missing), create=False):
+                pass
+        else:
+            with exclusive_palace_writer(str(missing), operation="test"):
+                pass
+    assert not missing.parent.exists()
+    assert not (clean_home / ".mempalace").exists()
