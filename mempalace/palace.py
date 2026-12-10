@@ -470,8 +470,12 @@ class MineAlreadyRunning(RuntimeError):
     """Raised when another `mempalace mine` already holds the per-palace lock."""
 
 
+class PalaceNotFound(FileNotFoundError):
+    """Raised when a writer that must not create a palace is pointed at a missing one."""
+
+
 @contextlib.contextmanager
-def mine_palace_lock(palace_path):
+def mine_palace_lock(palace_path, *, create: bool = True):
     """Per-palace non-blocking lock around the full `mine` pipeline.
 
     The per-file `mine_lock` only protects delete+insert interleave for a
@@ -495,8 +499,10 @@ def mine_palace_lock(palace_path):
 
     A filesystem that reports no inode (``st_ino == 0``) cannot prove which
     directory it is, so a writer is refused there with ``PalaceIdentityError``.
-    A path that does not exist yet is created first: the lock must name a
-    directory.
+    A path that does not exist yet is created first, because the lock must name a
+    directory, but only on this explicit create path (``create=True``, the default,
+    used by the miners). With ``create=False`` a missing palace is refused with
+    :class:`PalaceNotFound` before any directory or lock file exists.
 
     Non-blocking: if another `mine` is already writing to this palace,
     raise MineAlreadyRunning so the caller can exit cleanly instead of
@@ -523,7 +529,9 @@ def mine_palace_lock(palace_path):
     else:
         try:
             identity = capture_palace_identity(palace_path)
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            if not create:
+                raise PalaceNotFound(f"no palace found at {palace_path}") from exc
             # Not there yet: it is created below, but only on a filesystem that can name it.
             require_file_ids_under(palace_path)
             identity = capture_palace_identity(palace_path, create=True)
@@ -578,7 +586,7 @@ class PalaceWriteLocked(MineAlreadyRunning):
 
 
 @contextlib.contextmanager
-def exclusive_palace_writer(palace_path, *, operation: str):
+def exclusive_palace_writer(palace_path, *, operation: str, create: bool = False):
     """Hold the managed palace write scope for an offline writer, or refuse.
 
     Offline tools (repair, dedup, compress) mutate the same Chroma database the miner
@@ -593,12 +601,19 @@ def exclusive_palace_writer(palace_path, *, operation: str):
     The body receives the :class:`PalaceIdentity` the lock was taken on. A body that opens
     the palace passes that identity on (``ChromaBackend.get_collection`` takes it) instead
     of deriving a new one from the path, so a directory replaced after the lock is refused.
+
+    An offline writer works on an existing palace: a missing one is refused with
+    :class:`PalaceNotFound` and nothing is created. Only ``create=True`` (an explicit first
+    write into a new palace) lets the lock create the directory.
     """
     from .write_receipts import managed_write_scope
 
+    def lock_factory(target):
+        return mine_palace_lock(target, create=create)
+
     stack = contextlib.ExitStack()
     try:
-        scope = stack.enter_context(managed_write_scope(palace_path, lock_factory=mine_palace_lock))
+        scope = stack.enter_context(managed_write_scope(palace_path, lock_factory=lock_factory))
     except MineAlreadyRunning as exc:
         raise PalaceWriteLocked(
             f"{operation} refused: another writer holds the palace write lock for "
@@ -615,9 +630,15 @@ WRITE_LOCKED_EXIT_CODE = 75
 
 @contextlib.contextmanager
 def exit_75_when_write_locked():
-    """Turn a :class:`PalaceWriteLocked` refusal into a one-line stderr message and exit 75."""
+    """Turn a :class:`PalaceWriteLocked` refusal into a one-line stderr message and exit 75.
+
+    A :class:`PalaceNotFound` refusal (no palace to write to) exits 1 with a one-line message.
+    """
     try:
         yield
+    except PalaceNotFound as exc:
+        print(f"  {exc}", file=sys.stderr)
+        sys.exit(1)
     except PalaceWriteLocked as exc:
         print(f"  {exc}", file=sys.stderr)
         sys.exit(WRITE_LOCKED_EXIT_CODE)

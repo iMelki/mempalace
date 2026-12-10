@@ -973,7 +973,7 @@ def test_cli_bare_invocation_defaults_to_dry_run():
     assert "dry_run=not args.apply" in src
 
 
-def test_live_dedup_prewarns_palace_after_deletions(monkeypatch, capsys):
+def test_live_dedup_prewarns_palace_after_deletions(monkeypatch, capsys, tmp_path):
     """iMelki/mempalace#19: after live deletions, dedup must pre-warm the
     palace so the one-time post-mutation open cost is paid at mutation time."""
     calls = []
@@ -998,7 +998,7 @@ def test_live_dedup_prewarns_palace_after_deletions(monkeypatch, capsys):
 
     monkeypatch.setattr(dedup, "ChromaBackend", lambda: _FakeBackend())
 
-    dedup.dedup_palace(palace_path="X:/fake-palace", dry_run=False)
+    dedup.dedup_palace(palace_path=str(tmp_path), dry_run=False)
     out = capsys.readouterr().out
     assert "Pre-warming palace" in out
     assert calls, "post-deletion warm did not invoke search_memories"
@@ -1275,10 +1275,10 @@ def _fake_palace(monkeypatch, drawer_count=2, warm=None):
     monkeypatch.setattr(dedup, "dedup_source_group", lambda *a, **k: (["d1"], ["d2"]))
 
 
-def test_dedup_palace_apply_metrics_report_real_removals(monkeypatch, capsys):
+def test_dedup_palace_apply_metrics_report_real_removals(monkeypatch, capsys, tmp_path):
     _fake_palace(monkeypatch)
 
-    metrics = dedup.dedup_palace(palace_path="X:/fake-palace", dry_run=False)
+    metrics = dedup.dedup_palace(palace_path=str(tmp_path), dry_run=False)
 
     assert metrics["status"] == "applied"
     assert metrics["outcome"] == "ok"
@@ -1288,7 +1288,7 @@ def test_dedup_palace_apply_metrics_report_real_removals(monkeypatch, capsys):
     assert "status=applied" in capsys.readouterr().out
 
 
-def test_dedup_palace_metrics_flag_a_failed_post_mutation_warm(monkeypatch, capsys):
+def test_dedup_palace_metrics_flag_a_failed_post_mutation_warm(monkeypatch, capsys, tmp_path):
     """A skipped warm is not a failed dedup, but the run is not clean either:
     the next reader pays the cost this pass was meant to absorb."""
 
@@ -1297,7 +1297,7 @@ def test_dedup_palace_metrics_flag_a_failed_post_mutation_warm(monkeypatch, caps
 
     _fake_palace(monkeypatch, warm=_boom)
 
-    metrics = dedup.dedup_palace(palace_path="X:/fake-palace", dry_run=False)
+    metrics = dedup.dedup_palace(palace_path=str(tmp_path), dry_run=False)
 
     assert metrics["outcome"] == "ok-with-warnings"
     assert metrics["drawers_removed"] == 1
@@ -1991,7 +1991,7 @@ def test_apply_same_filename_dry_run_is_the_default_via_cli():
     assert "dry_run=not args.apply_same_filename" in src
 
 
-def test_apply_same_filename_blocked_without_fresh_backup(monkeypatch, capsys):
+def test_apply_same_filename_blocked_without_fresh_backup(monkeypatch, capsys, tmp_path):
     """The precondition check must refuse live deletion when no known-good
     backup exists -- proving the gate works, not working around it."""
     docs = {"c1": "COPIED", "c2": "COPIED"}
@@ -2007,7 +2007,7 @@ def test_apply_same_filename_blocked_without_fresh_backup(monkeypatch, capsys):
         },
     )
 
-    metrics = dedup.apply_same_filename_dedup(palace_path="X:/fake", dry_run=False)
+    metrics = dedup.apply_same_filename_dedup(palace_path=str(tmp_path), dry_run=False)
 
     assert fake_col.deleted_ids == []
     assert metrics["drawers_removed"] == 0
@@ -2018,7 +2018,9 @@ def test_apply_same_filename_blocked_without_fresh_backup(monkeypatch, capsys):
     assert "offsite-copy-not-verified" in out
 
 
-def test_apply_same_filename_deletes_only_same_filename_ids_when_gate_passes(monkeypatch, capsys):
+def test_apply_same_filename_deletes_only_same_filename_ids_when_gate_passes(
+    monkeypatch, capsys, tmp_path
+):
     docs = {
         "c1": "COPIED",
         "c2": "COPIED",
@@ -2039,7 +2041,7 @@ def test_apply_same_filename_deletes_only_same_filename_ids_when_gate_passes(mon
     )
     monkeypatch.setattr("mempalace.searcher.search_memories", lambda *a, **k: {"results": []})
 
-    metrics = dedup.apply_same_filename_dedup(palace_path="X:/fake", dry_run=False)
+    metrics = dedup.apply_same_filename_dedup(palace_path=str(tmp_path), dry_run=False)
 
     # exactly one of c1/c2 deleted (the other kept); neither shared-boilerplate
     # id (s1, s2) is ever touched
@@ -2052,7 +2054,7 @@ def test_apply_same_filename_deletes_only_same_filename_ids_when_gate_passes(mon
     assert metrics["backup_gate_ok"] is True
 
 
-def test_apply_same_filename_prewarms_after_live_deletion(monkeypatch, capsys):
+def test_apply_same_filename_prewarms_after_live_deletion(monkeypatch, capsys, tmp_path):
     docs = {"c1": "COPIED", "c2": "COPIED"}
     groups = {r"S:\a\x.txt": ["c1"], r"S:\b\x.txt": ["c2"]}
     _fake_same_filename_palace(monkeypatch, groups, docs)
@@ -2067,14 +2069,14 @@ def test_apply_same_filename_prewarms_after_live_deletion(monkeypatch, capsys):
         lambda *a, **k: calls.append((a, k)) or {"results": []},
     )
 
-    dedup.apply_same_filename_dedup(palace_path="X:/fake", dry_run=False)
+    dedup.apply_same_filename_dedup(palace_path=str(tmp_path), dry_run=False)
 
     out = capsys.readouterr().out
     assert "Pre-warming palace" in out
     assert calls, "post-deletion warm did not invoke search_memories"
 
 
-def test_apply_same_filename_no_op_when_nothing_to_delete(monkeypatch, capsys):
+def test_apply_same_filename_no_op_when_nothing_to_delete(monkeypatch, capsys, tmp_path):
     """No same-filename sets in scope: no backup check needed, no deletion,
     a clean no-op rather than a spurious block."""
     docs = {"s1": "SHARED", "s2": "SHARED"}
@@ -2087,7 +2089,7 @@ def test_apply_same_filename_no_op_when_nothing_to_delete(monkeypatch, capsys):
         lambda **k: backup_check_called.append(1) or {"ok": True, "reason": "x", "problems": []},
     )
 
-    metrics = dedup.apply_same_filename_dedup(palace_path="X:/fake", dry_run=False)
+    metrics = dedup.apply_same_filename_dedup(palace_path=str(tmp_path), dry_run=False)
 
     assert fake_col.deleted_ids == []
     assert metrics["status"] == "no-op"
