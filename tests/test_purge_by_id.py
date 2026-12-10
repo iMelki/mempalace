@@ -20,6 +20,7 @@ from test_write_receipts import (
     _store_and_run,
 )
 
+import mempalace.miner as miner_module
 import mempalace.write_receipts as write_receipts_module
 from mempalace.miner import process_file
 from mempalace.write_receipts import (
@@ -575,6 +576,12 @@ def test_failure_after_the_replacing_upsert_restores_the_legacy_snapshot(tmp_pat
 
     assert collection.rows[colliding] == legacy_row  # restored exactly
     assert collection.rows == before  # and read back: the whole source is as it was
+    # The hold entry no longer says the row was replaced: the replacement was rolled back.
+    hold = next(iter(store.recoveries_dir.glob("*/*.hold")))
+    replaced = json.loads(hold.read_text(encoding="utf-8"))["collections"]["drawers"][
+        "replaced_by_output"
+    ]
+    assert [record["state"] for record in replaced.values()] == ["rolled-back"]
 
 
 def test_replaced_held_row_that_finalize_sees_unchanged_fails_verification(tmp_path, monkeypatch):
@@ -664,3 +671,97 @@ def test_restore_failed_error_does_not_claim_a_record_when_the_write_failed(tmp_
     assert "could NOT be written" in str(raised.value)
     assert "record written" not in str(raised.value)
     assert not recovery_path.with_name(recovery_path.name + ".restore-failed").exists()
+
+
+def _tamper_hold(store, edit):
+    hold = next(iter(store.recoveries_dir.glob("*/*.hold")))
+    record = json.loads(hold.read_text(encoding="utf-8"))
+    edit(record["collections"]["drawers"])
+    hold.write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_hold_bound_to_a_different_snapshot_refuses_the_replacing_write(tmp_path, monkeypatch):
+    store, collection, kwargs, second_run, colliding, legacy_row = _collision_setup(tmp_path)
+    before = copy.deepcopy(collection.rows)
+    real_write = miner_module.write_receipted_collection_batch
+
+    def tamper_then_write(*args, **kw):
+        _tamper_hold(store, lambda entry: entry.update(snapshot_digest="sha256:" + "0" * 64))
+        return real_write(*args, **kw)
+
+    monkeypatch.setattr(miner_module, "write_receipted_collection_batch", tamper_then_write)
+
+    with pytest.raises(ReceiptRecoveryError, match="not bound to the recovery snapshot"):
+        process_file(receipt_run=second_run, **kwargs)
+
+    assert collection.rows == before  # nothing was replaced, and the source was rolled back
+
+
+def test_replacement_record_that_does_not_read_back_equal_refuses_the_write(tmp_path, monkeypatch):
+    """Right ids with wrong persisted state (or snapshot bytes) must not authorize the upsert."""
+    store, collection, kwargs, second_run, colliding, legacy_row = _collision_setup(tmp_path)
+    before = copy.deepcopy(collection.rows)
+    real_store = write_receipts_module._store_hold_collections
+
+    def store_with_altered_snapshot(path, *, collections, **kw):
+        collections = copy.deepcopy(dict(collections))
+        for entry in collections.values():
+            for record in (entry.get("replaced_by_output") or {}).values():
+                record["document"] = "not the legacy document"
+        return real_store(path, collections=collections, **kw)
+
+    monkeypatch.setattr(
+        write_receipts_module, "_store_hold_collections", store_with_altered_snapshot
+    )
+
+    with pytest.raises(ReceiptRecoveryError, match="did not read back"):
+        process_file(receipt_run=second_run, **kwargs)
+
+    assert collection.rows == before
+
+
+def test_miner_rollback_never_reinserts_a_row_whose_delete_was_not_attempted(tmp_path):
+    """End to end: the purge fails mid-way and an unattempted row has vanished; the miner's
+    own snapshot rollback must not put it back."""
+    project = tmp_path / "project"
+    project.mkdir()
+    source = project / "midpurge.md"
+    source.write_text(_long_source_text("first", lines=120), encoding="utf-8")
+    _, store, first_run = _store_and_run(tmp_path, config={"pipeline": "same"})
+    collection = _RecordingCollection()
+    kwargs = {
+        "filepath": source,
+        "project_path": project,
+        "collection": collection,
+        "wing": "project",
+        "rooms": [{"name": "general", "description": "general"}],
+        "agent": "test-runner",
+        "dry_run": False,
+        "receipt_store": store,
+    }
+    process_file(receipt_run=first_run, **kwargs)
+    baseline_ids = sorted(collection.rows)
+    assert len(baseline_ids) >= 3
+    source.write_text(_long_source_text("second", lines=120), encoding="utf-8")
+    second_run = store.create_run(caller="test-runner", mode="test", config={"pipeline": "same"})
+    real_delete = collection.delete
+    seen = []
+    vanished = []
+
+    def delete(*, ids=None, where=None, where_document=None):
+        seen.extend(ids or [])
+        if len(seen) == 2:
+            # The second delete fails, and a row that was never attempted disappears.
+            victim = next(item_id for item_id in baseline_ids if item_id not in seen)
+            collection.rows.pop(victim)
+            vanished.append(victim)
+            raise RuntimeError("store went away during the second delete")
+        return real_delete(ids=ids, where=where, where_document=where_document)
+
+    collection.delete = delete
+
+    with pytest.raises(Exception):  # the purge failure, plus a failed rollback verification
+        process_file(receipt_run=second_run, **kwargs)
+
+    assert vanished
+    assert vanished[0] not in collection.rows  # never reinserted by any path

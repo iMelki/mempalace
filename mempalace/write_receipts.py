@@ -1047,12 +1047,22 @@ class ReceiptStore:
                     collection = collections[name]
                     capability = restore_capabilities[(recovery.path, name)]
                     _delete_validated_collection_rows(collection, capability)
-                    _restore_missing_managed_source_rows(collection, snapshot)
+                    _restore_missing_managed_source_rows(
+                        collection,
+                        snapshot,
+                        only_ids=_attempted_restore_ids(
+                            recovery.path,
+                            receipt_id=recovery.receipt_id,
+                            source_identity=recovery.source_identity,
+                            collection_name=name,
+                        ),
+                    )
                     _verify_restored_snapshot(
                         collection,
                         snapshot,
                         recovery=recovery,
                     )
+                    _mark_replacements_rolled_back(recovery, name)
                 self._delete_recovery(recovery.path)
             outcomes.append(
                 {
@@ -1613,7 +1623,7 @@ def purge_managed_source_snapshot(
         local_path=local_path,
         source_aliases=source_aliases,
     )
-    deleted, held = _purge_validated_rows(collection, capability)
+    deleted, held = _purge_validated_rows(collection, capability, forward=True)
     remaining = [
         item_id
         for item_id in _managed_source_row_ids(
@@ -1662,12 +1672,22 @@ def rollback_managed_source_rows(
         collection_name=collection_name,
     )
     _delete_validated_collection_rows(collection, capability)
-    _restore_missing_managed_source_rows(collection, stored_snapshot)
+    _restore_missing_managed_source_rows(
+        collection,
+        stored_snapshot,
+        only_ids=_attempted_restore_ids(
+            recovery.path,
+            receipt_id=recovery.receipt_id,
+            source_identity=recovery.source_identity,
+            collection_name=collection_name,
+        ),
+    )
     _verify_restored_snapshot(
         collection,
         stored_snapshot,
         recovery=recovery,
     )
+    _mark_replacements_rolled_back(recovery, collection_name)
 
 
 def write_receipted_collection_batch(
@@ -2798,6 +2818,7 @@ def _unverified_captured_rows(
     ]
 
 
+_ATTEMPTED_SCHEMA = "mempalace-purge-attempted/v1"
 _HOLD_SCHEMA = "mempalace-purge-hold/v1"
 _RESTORE_FAILED_SCHEMA = "mempalace-purge-restore-failed/v1"
 
@@ -2809,6 +2830,57 @@ def _purge_hold_path(recovery_path: Path) -> Path:
 
 def _restore_failed_path(recovery_path: Path) -> Path:
     return recovery_path.with_name(recovery_path.name + ".restore-failed")
+
+
+def _attempted_path(recovery_path: Path) -> Path:
+    return recovery_path.with_name(recovery_path.name + ".attempted")
+
+
+def _record_attempted_deletes(
+    capability: _ManagedPurgeCapability,
+    attempted: Sequence[_ValidatedCollectionRow],
+) -> bool:
+    """Durably keep which rows a failed purge tried to delete, for the outer rollback."""
+    path = _attempted_path(capability.recovery_path)
+    existing = _read_json_record(path) or {}
+    collections = dict(existing.get("collections") or {})
+    if existing.get("receipt_id") != capability.receipt_id:
+        collections = {}
+    collections[capability.collection_name] = sorted(row.item_id for row in attempted)
+    record = {
+        "schema": _ATTEMPTED_SCHEMA,
+        "receipt_id": capability.receipt_id,
+        "source_identity": capability.source_identity,
+        "collections": collections,
+    }
+    try:
+        _atomic_write_json(path, record, immutable=False)
+    except Exception:  # noqa: BLE001 - the caller treats False as an unverified restore
+        return False
+    return True
+
+
+def _attempted_restore_ids(
+    recovery_path: Path,
+    *,
+    receipt_id: str,
+    source_identity: str,
+    collection_name: str,
+) -> Optional[set[str]]:
+    """Ids a failed purge attempted to delete; None means no purge failed mid-way."""
+    record = _read_json_record(_attempted_path(recovery_path))
+    if (
+        record is None
+        or record.get("schema") != _ATTEMPTED_SCHEMA
+        or record.get("receipt_id") != receipt_id
+        or record.get("source_identity") != source_identity
+        or not isinstance(record.get("collections"), dict)
+    ):
+        return None
+    ids = record["collections"].get(collection_name)
+    if not isinstance(ids, list):
+        return None
+    return {item_id for item_id in ids if isinstance(item_id, str)}
 
 
 def _read_json_record(path: Path) -> Optional[dict]:
@@ -2924,8 +2996,14 @@ def _mark_held_rows_replaced_by_output(
         return
     recovery = _load_rewrite_recovery(recovery_path, expected_source_identity=identity)
     snapshot = recovery.snapshots[collection_name]
+    digest = _snapshot_payload(snapshot)["manifest_digest"]
+    if entry["snapshot_digest"] != digest:
+        raise ReceiptRecoveryError(
+            "purge hold is not bound to the recovery snapshot; write refused"
+        )
     index_by_id = {item_id: index for index, item_id in enumerate(snapshot.ids)}
     replaced = dict(entry.get("replaced_by_output") or {})
+    expected_records = {}
     for item_id in colliding:
         row = existing_rows.get(item_id)
         index = index_by_id.get(item_id)
@@ -2933,27 +3011,60 @@ def _mark_held_rows_replaced_by_output(
             raise ReceiptRecoveryError(
                 "a held legacy row changed before this rewrite replaced it; write refused"
             )
-        replaced[item_id] = {
+        expected_records[item_id] = {
             "state": "replaced-by-output",
             "source_file": row[1].get("source_file"),
             "document": row[0],
             "metadata": dict(row[1]),
             "embedding": None if row[2] is None else [float(value) for value in row[2]],
         }
-    entry = {**entry, "replaced_by_output": replaced}
-    collections[collection_name] = entry
+    replaced.update(expected_records)
+    collections[collection_name] = {**entry, "replaced_by_output": replaced}
     try:
         _store_hold_collections(
             path, receipt_id=session.receipt_id, source_identity=identity, collections=collections
         )
         stored = _read_purge_hold(path, receipt_id=session.receipt_id, source_identity=identity)
-        stored_replaced = stored.get(collection_name, {}).get("replaced_by_output") or {}
     except Exception as exc:  # noqa: BLE001
         raise ReceiptRecoveryError(
             "could not record the held rows being replaced; nothing was written"
         ) from exc
-    if not set(colliding) <= set(stored_replaced):
+    stored_entry = stored.get(collection_name) or {}
+    stored_replaced = stored_entry.get("replaced_by_output") or {}
+    # The persisted record must equal what was meant to be written, and still be bound to
+    # the durable snapshot: present keys are not enough.
+    if stored_entry.get("snapshot_digest") != digest or any(
+        stored_replaced.get(item_id) != record for item_id, record in expected_records.items()
+    ):
         raise ReceiptRecoveryError("the replaced-row record did not read back; nothing was written")
+
+
+def _mark_replacements_rolled_back(recovery: ManagedRewriteRecovery, collection_name: str) -> None:
+    """After a verified rollback, a replaced-by-output hold entry must not stay as such."""
+    path = _purge_hold_path(recovery.path)
+    collections = _read_purge_hold(
+        path, receipt_id=recovery.receipt_id, source_identity=recovery.source_identity
+    )
+    entry = collections.get(collection_name)
+    replaced = (entry or {}).get("replaced_by_output")
+    if not replaced:
+        return
+    updated = {
+        item_id: {**record, "state": "rolled-back"} if isinstance(record, dict) else record
+        for item_id, record in replaced.items()
+    }
+    collections[collection_name] = {**entry, "replaced_by_output": updated}
+    try:
+        _store_hold_collections(
+            path,
+            receipt_id=recovery.receipt_id,
+            source_identity=recovery.source_identity,
+            collections=collections,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise ReceiptRecoveryError(
+            "rollback restored the rows but could not mark the replaced holds rolled back"
+        ) from exc
 
 
 def _record_restore_failure(
@@ -3040,6 +3151,8 @@ def _delete_validated_collection_rows(
 def _purge_validated_rows(
     collection: Any,
     capability: _ManagedPurgeCapability,
+    *,
+    forward: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Consume private recovery authority using ID+version-pin deletes, all or nothing.
 
@@ -3055,7 +3168,9 @@ def _purge_validated_rows(
 
     If a delete fails, every captured row is read back after the restore. Only when all
     of them equal their capture is the original error re-raised as unchanged; otherwise
-    a restore-failed record is written and ``restore-failed`` is raised.
+    a restore-failed record is written and ``restore-failed`` is raised. Only the forward
+    purge (``forward=True``) keeps the attempted-delete record the outer rollback uses;
+    rollback's own deletes of replacement rows are not purge attempts.
     """
     if (
         not isinstance(capability, _ManagedPurgeCapability)
@@ -3118,7 +3233,10 @@ def _purge_validated_rows(
                 )
             deleted.append(expected.item_id)
     except Exception as exc:
+        recorded_attempts = not forward or _record_attempted_deletes(capability, attempted)
         unverified = _unverified_captured_rows(collection, attempted, capability.rows)
+        if not recorded_attempts and not unverified:
+            unverified = [row.item_id for row in attempted] or ["(attempted-delete record)"]
         if not unverified:
             note = (
                 f"purge failed after {len(deleted)} delete(s); every captured row was restored "
@@ -3182,8 +3300,14 @@ def _callable_accepts_keyword(method: Callable[..., Any], keyword: str) -> bool:
 def _restore_missing_managed_source_rows(
     collection: Any,
     snapshot: ManagedSourceSnapshot,
+    *,
+    only_ids: Optional[set[str]] = None,
 ) -> None:
-    """Create only absent baseline rows; never overwrite a concurrent survivor."""
+    """Create only absent baseline rows; never overwrite a concurrent survivor.
+
+    With ``only_ids`` (the ids a failed purge actually tried to delete) a missing row
+    outside that set is not reinserted; the caller's snapshot readback then fails on it.
+    """
     _snapshot_payload(snapshot)
     current = _collection_rows_for_ids(
         collection,
@@ -3195,7 +3319,8 @@ def _restore_missing_managed_source_rows(
     for index, item_id in enumerate(snapshot.ids):
         row = current.get(item_id)
         if row is None:
-            missing_indexes.append(index)
+            if only_ids is None or item_id in only_ids:
+                missing_indexes.append(index)
         elif not _row_matches_snapshot(row, snapshot, index):
             raise ReceiptRecoveryError(
                 "rollback found a non-baseline row at a baseline ID; refusing overwrite"
