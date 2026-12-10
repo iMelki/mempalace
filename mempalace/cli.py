@@ -1193,8 +1193,7 @@ def cmd_compress(args):
     # The write lock names a directory, so taking it creates a missing one. Compress never
     # creates a palace: refuse a path that is not there before any lock or directory exists.
     if not os.path.isdir(palace_path):
-        print(f"
-  No palace found at {palace_path}")
+        print(f"\n  No palace found at {palace_path}")
         print("  Run: mempalace init <dir> then mempalace mine <dir>")
         sys.exit(1)
     # Opening the palace can repair SQLite or quarantine index files, even for a dry run,
