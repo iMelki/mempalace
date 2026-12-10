@@ -14,6 +14,12 @@ import sys
 import time
 
 from .backends.chroma import ChromaBackend
+from .palace_identity import (
+    PalaceIdentity,
+    capture_palace_identity,
+    lock_digest,
+    require_file_ids_under,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -464,8 +470,12 @@ class MineAlreadyRunning(RuntimeError):
     """Raised when another `mempalace mine` already holds the per-palace lock."""
 
 
+class PalaceNotFound(FileNotFoundError):
+    """Raised when a writer that must not create a palace is pointed at a missing one."""
+
+
 @contextlib.contextmanager
-def mine_palace_lock(palace_path: str):
+def mine_palace_lock(palace_path, *, create: bool = True):
     """Per-palace non-blocking lock around the full `mine` pipeline.
 
     The per-file `mine_lock` only protects delete+insert interleave for a
@@ -475,19 +485,37 @@ def mine_palace_lock(palace_path: str):
     which (combined with chromadb's multi-threaded ParallelFor) can
     corrupt the HNSW graph and produce sparse link_lists.bin blowups.
 
-    The lock file is keyed by sha256(palace_path) so mines against
-    *different* palaces can still run in parallel — we only serialize
-    writes into the same palace, which is the correctness boundary.
+    The lock file is keyed by the palace directory's file identity,
+    ``(st_dev, st_ino)``, so mines against *different* palaces can still run
+    in parallel; we only serialize writes into the same palace, which is the
+    correctness boundary.
 
-    The key is derived from a fully normalized form of the path:
-    `realpath` resolves symlinks and `..` segments, and `normcase` folds
-    case on Windows (which has a case-insensitive filesystem). Without
-    normcase, `C:\\Palace` and `c:\\palace` would hash to different keys
-    on Windows and let two concurrent mines touch the same on-disk palace.
+    A path string is not a safe key: `normcase` follows the operating system,
+    not the volume, so it would merge two directories that differ only in case
+    on a case-sensitive Windows directory and split one directory on a
+    case-insensitive POSIX volume. Every spelling of one directory (relative,
+    absolute, a symlink or junction, a case variant on a case-insensitive
+    volume) has one file identity, so they all contend for one lock.
+
+    A filesystem that reports no inode (``st_ino == 0``) cannot prove which
+    directory it is, so a writer is refused there with ``PalaceIdentityError``.
+    A path that does not exist yet is created first, because the lock must name a
+    directory, but only on this explicit create path (``create=True``, the default,
+    used by the miners). With ``create=False`` a missing palace is refused with
+    :class:`PalaceNotFound` before any directory or lock file exists.
 
     Non-blocking: if another `mine` is already writing to this palace,
     raise MineAlreadyRunning so the caller can exit cleanly instead of
     piling up as a waiting worker.
+
+    ``palace_path`` is a path string (resolved once, here, into an identity) or the
+    :class:`PalaceIdentity` a collection was opened on. An identity is never re-resolved:
+    once the lock is held it is verified, and the lock is refused with
+    ``PalaceIdentityError`` if the directory is no longer the one that was opened.
+
+    The context manager yields the :class:`PalaceIdentity` it locked and verified. A caller
+    that goes on to write binds exactly that identity (``managed_write_scope`` does); it never
+    stats the path again.
 
     Its lock-path sentinel persists for the same reason as ``mine_lock``:
     deleting a path while another process may still have the previous file
@@ -495,10 +523,24 @@ def mine_palace_lock(palace_path: str):
     close releases the lock; any retention policy is separate from locking.
     """
     lock_dir = os.path.join(os.path.expanduser("~"), ".mempalace", "locks")
+    # The lock directory is created only after the target is captured and validated: a
+    # missing target must be refused before anything exists, and creating the lock directory
+    # first would create a target that is, or lies under, that directory.
+    if isinstance(palace_path, PalaceIdentity):
+        identity = palace_path
+    else:
+        try:
+            identity = capture_palace_identity(palace_path)
+        except FileNotFoundError as exc:
+            if not create:
+                raise PalaceNotFound(f"no palace found at {palace_path}") from exc
+            # Not there yet: it is created below, but only on a filesystem that can name it.
+            require_file_ids_under(palace_path)
+            identity = capture_palace_identity(palace_path, create=True)
+    identity.require_file_id()  # refuse before any lock file exists
+    resolved = identity.path
+    palace_key = lock_digest(identity.key)
     os.makedirs(lock_dir, exist_ok=True)
-    resolved = os.path.realpath(os.path.expanduser(palace_path))
-    lock_key_source = os.path.normcase(resolved)
-    palace_key = hashlib.sha256(lock_key_source.encode()).hexdigest()[:16]
     lock_path = os.path.join(lock_dir, f"mine_palace_{palace_key}.lock")
 
     lf = open(lock_path, "w")
@@ -524,7 +566,8 @@ def mine_palace_lock(palace_path: str):
                 raise MineAlreadyRunning(
                     f"another `mempalace mine` is already running against {resolved}"
                 ) from exc
-        yield
+        identity.verify(for_write=True)  # hold the lock first, then refuse if the directory moved
+        yield identity
     finally:
         if acquired:
             try:
@@ -546,7 +589,7 @@ class PalaceWriteLocked(MineAlreadyRunning):
 
 
 @contextlib.contextmanager
-def exclusive_palace_writer(palace_path: str, *, operation: str):
+def exclusive_palace_writer(palace_path, *, operation: str, create: bool = False):
     """Hold the managed palace write scope for an offline writer, or refuse.
 
     Offline tools (repair, dedup, compress) mutate the same Chroma database the miner
@@ -554,19 +597,33 @@ def exclusive_palace_writer(palace_path: str, *, operation: str):
     ``managed_write_scope`` instead of writing underneath a running writer, and they
     refuse with :class:`PalaceWriteLocked` when another writer already holds it.
     Nested use inside an already-held scope for the same palace reuses that scope.
+    ``palace_path`` may be the :class:`PalaceIdentity` a collection was opened on; it is
+    verified, not re-resolved, and a directory that moved is refused with
+    ``PalaceIdentityError``.
+
+    The body receives the :class:`PalaceIdentity` the lock was taken on. A body that opens
+    the palace passes that identity on (``ChromaBackend.get_collection`` takes it) instead
+    of deriving a new one from the path, so a directory replaced after the lock is refused.
+
+    An offline writer works on an existing palace: a missing one is refused with
+    :class:`PalaceNotFound` and nothing is created. Only ``create=True`` (an explicit first
+    write into a new palace) lets the lock create the directory.
     """
     from .write_receipts import managed_write_scope
 
+    def lock_factory(target):
+        return mine_palace_lock(target, create=create)
+
     stack = contextlib.ExitStack()
     try:
-        stack.enter_context(managed_write_scope(palace_path, lock_factory=mine_palace_lock))
+        scope = stack.enter_context(managed_write_scope(palace_path, lock_factory=lock_factory))
     except MineAlreadyRunning as exc:
         raise PalaceWriteLocked(
             f"{operation} refused: another writer holds the palace write lock for "
-            f"{palace_path}. Wait for it to finish and run {operation} again."
+            f"{getattr(palace_path, 'path', palace_path)}. Wait for it to finish and run {operation} again."
         ) from exc
     with stack:
-        yield
+        yield scope.identity
 
 
 #: Exit status for a command refused because another writer holds the palace lock
@@ -576,9 +633,15 @@ WRITE_LOCKED_EXIT_CODE = 75
 
 @contextlib.contextmanager
 def exit_75_when_write_locked():
-    """Turn a :class:`PalaceWriteLocked` refusal into a one-line stderr message and exit 75."""
+    """Turn a :class:`PalaceWriteLocked` refusal into a one-line stderr message and exit 75.
+
+    A :class:`PalaceNotFound` refusal (no palace to write to) exits 1 with a one-line message.
+    """
     try:
         yield
+    except PalaceNotFound as exc:
+        print(f"  {exc}", file=sys.stderr)
+        sys.exit(1)
     except PalaceWriteLocked as exc:
         print(f"  {exc}", file=sys.stderr)
         sys.exit(WRITE_LOCKED_EXIT_CODE)

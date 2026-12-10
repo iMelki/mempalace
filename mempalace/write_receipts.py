@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
+from .palace_identity import PalaceIdentity, PalaceIdentityError, capture_palace_identity
 from .version import __version__
 
 RECEIPT_SCHEMA = "mempalace-source-write-receipt/v1"
@@ -137,30 +138,58 @@ class ReceiptDurabilityError(ReceiptRecoveryError):
 
 @contextmanager
 def managed_write_scope(
-    palace_path: Union[str, os.PathLike],
+    palace_path: Union[str, os.PathLike, PalaceIdentity],
     *,
-    lock_factory: Callable[[str], Any],
+    lock_factory: Callable[[Any], Any],
 ):
     """Hold the exclusive palace lock and expose private mutation authority.
 
     This is an in-process trusted-adapter boundary, not a Chroma transaction.
     Nested scopes for the same palace reuse the already-held cross-process lock.
+    A :class:`PalaceIdentity` is used as captured, never resolved again: it is handed to
+    ``lock_factory`` as is and verified when a nested scope reuses the held lock. A path
+    is resolved once into an identity, and palaces are compared by file identity, not by
+    path text. A path that does not exist yet has no identity: it is handed on as a path
+    for ``lock_factory`` to create. Either way the factory yields the :class:`PalaceIdentity`
+    it locked, and the scope binds that identity and nothing else.
     """
-    resolved = Path(palace_path).expanduser().resolve()
+    identity = _identity_of(palace_path)
+    resolved = (
+        Path(identity.path) if identity is not None else Path(palace_path).expanduser().resolve()
+    )
     current = _MANAGED_WRITE_SCOPE.get()
     if current is not None:
-        if current.palace_path != resolved:
+        if identity is not None:
+            identity.verify()
+        if not _same_palace(current, resolved, identity):
             raise ReceiptRecoveryError(
                 "one process context cannot mutate two palaces under one managed lock"
             )
         yield current
         return
 
-    with lock_factory(str(resolved)):
+    with lock_factory(identity if identity is not None else str(resolved)) as locked:
+        # The lock factory yields the identity it locked. The scope binds exactly that
+        # identity: it is never re-captured from the path, and a missing, file-less or
+        # unverifiable one refuses.
+        if not isinstance(locked, PalaceIdentity):
+            raise PalaceIdentityError(
+                "palace identity refused: the lock factory did not yield the identity it "
+                "locked, so the write scope cannot be bound to a verified directory."
+            )
+        locked.verify(for_write=True)  # directory replaced between the lock and the scope
+        if identity is not None and locked.key != identity.key:
+            raise PalaceIdentityError(
+                f"palace identity refused: the lock was taken on {locked.path}, not on the "
+                f"directory the scope was opened on ({identity.path})."
+            )
+        resolved = Path(locked.path)
         state = _ManagedWriteScope(
             authority=_MANAGED_WRITE_AUTHORITY,
             palace_path=resolved,
             nonce=object(),
+            file_id=locked.file_id,
+            identity=locked,
         )
         token = _MANAGED_WRITE_SCOPE.set(state)
         try:
@@ -169,13 +198,45 @@ def managed_write_scope(
             _MANAGED_WRITE_SCOPE.reset(token)
 
 
-def _require_managed_write_scope(palace_path: Union[str, os.PathLike]) -> _ManagedWriteScope:
-    resolved = Path(palace_path).expanduser().resolve()
+def _identity_of(palace_path) -> Optional[PalaceIdentity]:
+    """The palace's identity, or None when it does not exist yet."""
+    if isinstance(palace_path, PalaceIdentity):
+        return palace_path
+    try:
+        return capture_palace_identity(palace_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def _same_palace(
+    scope: "_ManagedWriteScope", resolved: Path, identity: Optional[PalaceIdentity]
+) -> bool:
+    """Same palace by file identity when the scope has one, else by resolved path.
+
+    A scope bound to a file identity never falls back to path text: a locked directory that
+    is now missing, is a file, or has no file id is a different palace.
+    """
+    if scope.file_id is not None:
+        return identity is not None and identity.has_file_id and identity.file_id == scope.file_id
+    return scope.palace_path == resolved
+
+
+def _require_managed_write_scope(
+    palace_path: Union[str, os.PathLike, PalaceIdentity],
+) -> _ManagedWriteScope:
+    if isinstance(palace_path, PalaceIdentity):
+        # The mutation boundary: the identity is checked against the directory NOW, not just
+        # compared by id with the scope's.
+        palace_path.verify(for_write=True)
+    identity = _identity_of(palace_path)
+    resolved = (
+        Path(identity.path) if identity is not None else Path(palace_path).expanduser().resolve()
+    )
     current = _MANAGED_WRITE_SCOPE.get()
     if (
         current is None
         or current.authority is not _MANAGED_WRITE_AUTHORITY
-        or current.palace_path != resolved
+        or not _same_palace(current, resolved, identity)
     ):
         raise ReceiptRecoveryError(
             "managed collection mutation requires the exclusive palace write scope"
@@ -346,6 +407,8 @@ class _ManagedWriteScope:
     authority: object
     palace_path: Path
     nonce: object
+    file_id: Optional[tuple] = None  # (st_dev, st_ino) of the locked directory
+    identity: Optional[PalaceIdentity] = None  # the identity the lock yielded, as locked
 
 
 @dataclass(frozen=True)
