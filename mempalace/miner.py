@@ -56,6 +56,7 @@ from .mine_progress import (
     validate_source_bytes,
 )
 from .write_receipts import (
+    LegacyReceiptUnreadableError,
     ManagedRunIdentity,
     ReceiptError,
     ReceiptIdentityError,
@@ -1126,6 +1127,36 @@ def _process_file_locked(
         if receipt is not None and receipt.state not in {"COMPLETE", "ABORT", "FAIL"}:
             receipt.fail(exc, stage="filesystem-write")
         raise
+
+
+def legacy_unreadable_report_lines(receipt_store: Optional[ReceiptStore]) -> list[str]:
+    """Run-report lines for sources whose legacy receipt scan was incomplete."""
+    flagged = receipt_store.legacy_unreadable_sources if receipt_store is not None else {}
+    if not flagged:
+        return []
+    return [
+        f"  Legacy receipts: legacy-receipt-unreadable for {len(flagged)} source(s).",
+        "    A legacy receipt event blocked on read; those sources were treated as not "
+        "complete (re-mined, fail closed per source).",
+    ]
+
+
+def _report_if_legacy_unreadable(
+    receipt_store: Optional[ReceiptStore],
+    filepath: Path,
+    display_index: int,
+    total: int,
+    source_index: int,
+) -> None:
+    """Print a progress line when this source was flagged legacy-receipt-unreadable."""
+    if receipt_store is None:
+        return
+    identity = receipt_store.source_identity(str(filepath), local_path=True)
+    if identity in receipt_store.legacy_unreadable_sources:
+        print(
+            f"  ! [{display_index:4}/{total}] source-index:{source_index} "
+            "legacy-receipt-unreadable (treated as not complete)"
+        )
 
 
 class _ReceiptedCollectionWriter:
@@ -2457,8 +2488,21 @@ def _mine_impl(
                 # capture the last-attempted file via last_file below.
                 last_file = filepath.name
                 raise
+            except LegacyReceiptUnreadableError:
+                # Fail closed for this source only. The progress journal cannot skip an
+                # index, so a progress-journaled run still stops here.
+                if progress is not None:
+                    raise
+                print(
+                    f"  ! [{display_index:4}/{len(files)}] source-index:{source_index} "
+                    "legacy-receipt-unreadable (source not mined; fails closed)"
+                )
+                continue
             files_processed += 1
             last_file = filepath.name
+            _report_if_legacy_unreadable(
+                receipt_store, filepath, display_index, len(files), source_index
+            )
             if not dry_run and progress is not None:
                 receipt, verification = _verify_manifest_source_receipt(
                     receipt_store=receipt_store,
@@ -2512,6 +2556,8 @@ def _mine_impl(
         print(f"  Files processed: {files_processed - files_skipped}")
         print(f"  Files skipped (already filed): {files_skipped}")
         print(f"  Drawers filed: {total_drawers}")
+        for line in legacy_unreadable_report_lines(receipt_store):
+            print(line)
         print("\n  By room:")
         for room, count in sorted(room_counts.items(), key=lambda x: x[1], reverse=True):
             print(f"    {room:20} {count} files")
