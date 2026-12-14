@@ -419,3 +419,71 @@ def test_report_lines_name_each_flagged_source_count_and_no_paths(tmp_path, bloc
     assert _STATUS in text
     assert "2 source(s)" in text
     assert str(tmp_path) not in text
+
+
+def _partition_hang_file(store, identity):
+    digest = write_receipts_module._digest_value(identity)
+    path = store.events_dir / digest / "run-id" / "receipt-id" / "000003-complete.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{}", encoding="utf-8")
+    return path
+
+
+def test_blocking_file_under_another_sources_partition_is_never_opened(tmp_path, blocking):
+    store, _ = _store(tmp_path)
+    owner = store.source_identity("logical://owner")
+    other = store.source_identity("logical://other")
+    hang = _partition_hang_file(store, owner)
+    reads = blocking(hang)
+
+    started = time.monotonic()
+    candidates = store._complete_events_for_source(other)
+
+    assert time.monotonic() - started < _TEST_TIMEOUT * 4  # no timeout was waited on
+    assert candidates == {}
+    assert reads.calls(hang) == 0  # the open was never attempted
+    assert other not in store.legacy_unreadable_sources
+    assert not list(store.events_dir.rglob(f"*-{_STATUS}.json"))
+
+
+def test_blocking_file_under_the_sources_own_partition_fails_closed_for_it_only(tmp_path, blocking):
+    store, _ = _store(tmp_path)
+    owner = store.source_identity("logical://owner")
+    other = store.source_identity("logical://other")
+    hang = _partition_hang_file(store, owner)
+    reads = blocking(hang)
+
+    started = time.monotonic()
+    assert store._complete_events_for_source(owner) == {}
+    assert store.find_current(owner) is None
+    assert store._complete_events_for_source(other) == {}
+
+    assert time.monotonic() - started < _BOUNDED_SECONDS
+    assert reads.calls(hang) == 1  # waited once, never re-opened
+    assert store.legacy_unreadable_sources[owner]["status"] == _STATUS
+    assert other not in store.legacy_unreadable_sources
+
+
+def test_genuine_legacy_file_outside_any_partition_still_gets_the_bounded_read(tmp_path, blocking):
+    store, _ = _store(tmp_path)
+    other = store.source_identity("logical://other")
+    hang = _hang_file(store)
+    reads = blocking(hang)
+
+    store._complete_events_for_source(other)
+
+    assert reads.calls(hang) == 1
+    assert store.legacy_unreadable_sources[other]["status"] == _STATUS
+
+
+def test_foreign_partition_check_is_exact():
+    check = write_receipts_module._is_foreign_partition_path
+    events = Path("events")
+    own = "a" * 64
+    other = "b" * 64
+    assert check(events / other / "r" / "c" / "1-complete.json", events, own)
+    assert not check(events / own / "r" / "c" / "1-complete.json", events, own)
+    assert not check(events / "legacy-run" / "c" / "1-complete.json", events, own)
+    assert not check(events / ("B" * 64) / "c" / "1-complete.json", events, own)
+    assert not check(events / ("b" * 63) / "c" / "1-complete.json", events, own)
+    assert not check(Path("elsewhere") / other / "1-complete.json", events, own)

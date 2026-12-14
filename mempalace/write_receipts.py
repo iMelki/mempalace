@@ -689,8 +689,16 @@ class ReceiptStore:
             list(source_events.rglob("*-complete.json")) if source_events.exists() else []
         )
         for path in partition_paths:
+            if path in self._legacy_blocked:
+                self._note_legacy_unreadable(source_identity, path)
+                continue
             try:
-                event = _read_json(path)
+                event = _read_json_bounded(path, _LEGACY_RECEIPT_READ_TIMEOUT_SECONDS)
+            except _LegacyReadTimeout:
+                # Only this source's own partition can hold this file: fail closed for it.
+                self._legacy_blocked.add(path)
+                self._note_legacy_unreadable(source_identity, path)
+                continue
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 raise ReceiptConflictError("source receipt journal is unreadable") from exc
             if not _is_complete_event_for_source(event, source_identity):
@@ -702,9 +710,14 @@ class ReceiptStore:
         if partition_paths and _partition_is_self_contained(candidates):
             return candidates
 
+        own_digest = _digest_value(source_identity)
+
         # Compatibility for COMPLETE events created before source partitioning.
         for path in self.events_dir.rglob("*-complete.json"):
             if path in partition_paths:
+                continue
+            if _is_foreign_partition_path(path, self.events_dir, own_digest):
+                # Written under another source's digest dir: not a legacy event for us.
                 continue
             if path in self._legacy_blocked:
                 # Already blocked this store: never wait or spawn another reader for it.
@@ -4910,6 +4923,23 @@ def _read_json_bounded(path: Path, timeout: float) -> dict:
     if "error" in outcome:
         raise outcome["error"]
     return outcome["value"]
+
+
+_PARTITION_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_foreign_partition_path(path: Path, events_dir: Path, own_digest: str) -> bool:
+    """True when ``path`` lies under another source's partition digest directory.
+
+    ``write_event`` is the only writer under ``events_dir`` and always uses
+    ``events_dir/<64-hex source digest>/<run>/<receipt>/...``, so such a file belongs
+    to that other source by construction and is never a legacy event for this one.
+    """
+    try:
+        first = path.relative_to(events_dir).parts[0]
+    except (ValueError, IndexError):
+        return False
+    return first != own_digest and _PARTITION_DIGEST_RE.fullmatch(first) is not None
 
 
 def _partition_is_self_contained(candidates: Mapping[str, tuple[dict, Path]]) -> bool:
