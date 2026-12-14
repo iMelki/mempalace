@@ -1128,6 +1128,18 @@ def _process_file_locked(
         raise
 
 
+def legacy_unreadable_report_lines(receipt_store: Optional[ReceiptStore]) -> list[str]:
+    """Run-report lines for sources whose legacy receipt scan was incomplete."""
+    flagged = receipt_store.legacy_unreadable_sources if receipt_store is not None else {}
+    if not flagged:
+        return []
+    return [
+        f"  Legacy receipts: legacy-receipt-unreadable for {len(flagged)} source(s).",
+        "    A legacy receipt event blocked on read; those sources were treated as not "
+        "complete (re-mined, fail closed per source).",
+    ]
+
+
 class _ReceiptedCollectionWriter:
     """Narrow adapter for helpers that only need collection.upsert()."""
 
@@ -2459,6 +2471,15 @@ def _mine_impl(
                 raise
             files_processed += 1
             last_file = filepath.name
+            if (
+                receipt_store is not None
+                and receipt_store.source_identity(str(filepath), local_path=True)
+                in receipt_store.legacy_unreadable_sources
+            ):
+                print(
+                    f"  ! [{display_index:4}/{len(files)}] source-index:{source_index} "
+                    "legacy-receipt-unreadable (treated as not complete)"
+                )
             if not dry_run and progress is not None:
                 receipt, verification = _verify_manifest_source_receipt(
                     receipt_store=receipt_store,
@@ -2512,6 +2533,8 @@ def _mine_impl(
         print(f"  Files processed: {files_processed - files_skipped}")
         print(f"  Files skipped (already filed): {files_skipped}")
         print(f"  Drawers filed: {total_drawers}")
+        for line in legacy_unreadable_report_lines(receipt_store):
+            print(line)
         print("\n  By room:")
         for room, count in sorted(room_counts.items(), key=lambda x: x[1], reverse=True):
             print(f"    {room:20} {count} files")

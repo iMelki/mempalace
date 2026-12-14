@@ -52,13 +52,15 @@ class _MemoryCollection:
                 metadata = dict(metadatas[index] or {})
             self.rows[item_id] = (document, metadata)
 
-    def get(self, *, ids=None, where=None, where_document=None, limit=None, offset=None, include=None):
+    def get(
+        self, *, ids=None, where=None, where_document=None, limit=None, offset=None, include=None
+    ):
         del where_document, include
         selected = []
         for item_id, (document, metadata) in self.rows.items():
             if ids is not None and item_id not in ids:
                 continue
-            if where is not None and not all(metadata.get(k) == v for k, v in where.items()):
+            if where is not None and not self._matches_where(metadata, where):
                 continue
             selected.append((item_id, document, dict(metadata)))
         selected = selected[offset or 0 :]
@@ -75,12 +77,18 @@ class _MemoryCollection:
         for item_id, (_, metadata) in list(self.rows.items()):
             if ids is not None and item_id not in ids:
                 continue
-            if where is not None and not all(metadata.get(k) == v for k, v in where.items()):
+            if where is not None and not self._matches_where(metadata, where):
                 continue
             self.rows.pop(item_id)
 
     def count(self):
         return len(self.rows)
+
+    @classmethod
+    def _matches_where(cls, metadata, where):
+        if "$and" in where:
+            return all(cls._matches_where(metadata, item) for item in where["$and"])
+        return all(metadata.get(key) == value for key, value in where.items())
 
 
 class _BlockingReads:
@@ -101,7 +109,9 @@ class _BlockingReads:
             return real(path)
 
         monkeypatch.setattr(write_receipts_module, "_read_json", fake)
-        monkeypatch.setattr(write_receipts_module, "_LEGACY_RECEIPT_READ_TIMEOUT_SECONDS", _TEST_TIMEOUT)
+        monkeypatch.setattr(
+            write_receipts_module, "_LEGACY_RECEIPT_READ_TIMEOUT_SECONDS", _TEST_TIMEOUT
+        )
 
     def calls(self, path):
         return self.attempts[Path(path)]
