@@ -740,3 +740,84 @@ def test_finalize_raises_and_keeps_the_recovery_when_the_journal_is_unreadable(t
                 identity, rewrite.receipt_id, collections={"drawers": collection}
             )
     assert recovery_path.exists()
+
+
+def _journal_events(store):
+    return sorted(
+        p.relative_to(store.events_dir).as_posix()
+        for p in store.events_dir.rglob("*.json")
+        if "legacy-unreadable" not in p.parts
+    )
+
+
+def test_begin_source_refuses_an_unreadable_head_instead_of_starting_a_fresh_write(
+    tmp_path, blocking
+):
+    palace, store, collection, locator, baseline, _ = _seed_receipted_recovery_source(tmp_path)
+    reopened = ReceiptStore(palace)
+    identity = baseline["source"]["identity"]
+    (head,) = [
+        p
+        for p in reopened.events_dir.rglob("*-complete.json")
+        if p.parent.name == baseline["receipt_id"]
+    ]
+    reads = blocking(head)  # the indexed head cannot be read; no recovery is pending
+    events_before = _journal_events(reopened)
+    rows_before = copy.deepcopy(collection.rows)
+    run = reopened.create_run(caller="test-runner", mode="test", config={"fixture": 9})
+    digest = sha256_bytes(b"fresh write")
+
+    with pytest.raises(write_receipts_module.LegacyReceiptUnreadableError):
+        reopened.begin_source(
+            run=run,
+            source_locator=locator,
+            source_content_hash=digest,
+            source_version_hash=digest,
+            source_size_bytes=11,
+            adapter_name="recovery-fixture",
+            adapter_version="1",
+        )
+
+    assert reopened.legacy_unreadable_sources[identity]["status"] == _STATUS
+    assert reads.total() == 1
+    assert _journal_events(reopened) == events_before  # no START, no COMPLETE
+    assert collection.rows == rows_before
+
+
+def test_reconcile_never_restores_when_the_second_head_lookup_is_unreadable(tmp_path, blocking):
+    palace, store, collection, locator, baseline, snapshot = _seed_receipted_recovery_source(
+        tmp_path
+    )
+    _, recovery_path = _begin_recovery_rewrite(store, locator, baseline, snapshot)
+    reopened = ReceiptStore(palace)
+    (head,) = [
+        p
+        for p in reopened.events_dir.rglob("*-complete.json")
+        if p.parent.name == baseline["receipt_id"]
+    ]
+    reads = blocking()
+    guarded = write_receipts_module._read_json
+    seen = {"count": 0}
+
+    def block_from_the_second_read(path):
+        if Path(path) == head:
+            seen["count"] += 1
+            if seen["count"] == 2:  # the journal scan read it fine; the index lookup blocks
+                reads.blocked.add(head)
+                reads.attempts[head] = 0
+        return guarded(path)
+
+    write_receipts_module._read_json = block_from_the_second_read
+    try:
+        events_before = _journal_events(reopened)
+        rows_before = copy.deepcopy(collection.rows)
+        with _managed_write_scope(reopened):
+            outcomes = reopened.reconcile_pending_rewrites({"drawers": collection})
+    finally:
+        write_receipts_module._read_json = guarded
+
+    assert outcomes == ()  # restore was never chosen
+    assert recovery_path.exists()
+    assert baseline["source"]["identity"] in reopened.legacy_unreadable_sources
+    assert _journal_events(reopened) == events_before
+    assert collection.rows == rows_before

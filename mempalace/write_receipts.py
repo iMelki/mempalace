@@ -549,6 +549,14 @@ class ReceiptStore:
             raise ReceiptRecoveryError(
                 "pending managed rewrite recovery must be reconciled before a new source write"
             )
+        previous_complete = self.find_current(source_identity)
+        if previous_complete is None and source_identity in self._legacy_unreadable:
+            # An unreadable head or an incomplete scan looks like "no receipt": never start a
+            # write (and so never purge or republish) from an unproven lineage.
+            raise LegacyReceiptUnreadableError(
+                f"{_LEGACY_UNREADABLE_STATUS}: receipt lineage could not be read, so a new "
+                "source write cannot start"
+            )
         source = {
             "identity": source_identity,
             "content_hash": source_content_hash,
@@ -584,7 +592,7 @@ class ReceiptStore:
             run=run,
             source=source,
             receipt_id=receipt_id,
-            previous_complete=self.find_current(source_identity),
+            previous_complete=previous_complete,
         )
 
     def find_current(
@@ -1232,6 +1240,9 @@ class ReceiptStore:
                 # closed for this source only) and keep reconciling the others.
                 continue
             current = self.find_current(recovery.source_identity)
+            if current is None and recovery.source_identity in self._legacy_unreadable:
+                # An unreadable head is not "no head": restore cannot be proven either.
+                continue
             current_id = current.get("receipt_id") if current is not None else None
             if complete is not None:
                 if current_id != recovery.receipt_id:
