@@ -113,8 +113,9 @@ _LEGACY_RECEIPT_READ_TIMEOUT_SECONDS = _read_positive_finite_timeout_from_env(
     minimum=1.0,
     maximum=60.0,
 )
-# Upper bound on abandoned (still blocked) reader threads per store.
-_LEGACY_MAX_BLOCKED_READS = 8
+# Upper bound on in-flight journal reader threads per store, across every entry point.
+# A slot is held until the reader thread actually exits, not until its caller gives up.
+_LEGACY_MAX_INFLIGHT_READS = 16
 _LEGACY_UNREADABLE_STATUS = "legacy-receipt-unreadable"
 _LEGACY_UNREADABLE_SCHEMA = "mempalace-legacy-receipt-unreadable/v1"
 _MANAGED_WRITE_READBACK_INITIAL_RETRY_SECONDS = 0.01
@@ -144,6 +145,10 @@ class ReceiptConflictError(ReceiptError):
 
 class ReceiptRecoveryError(ReceiptError):
     """Raised when a durable managed rewrite cannot be reconciled exactly."""
+
+
+class LegacyReceiptUnreadableError(ReceiptRecoveryError):
+    """A journal read blocked, so this source's receipt state cannot be proven (fail closed)."""
 
 
 class ReceiptDurabilityError(ReceiptRecoveryError):
@@ -472,7 +477,8 @@ class ReceiptStore:
         self.sources_dir = self.root / "sources"
         self.invalidations_dir = self.root / "invalidations"
         self.recoveries_dir = self.root / "recoveries"
-        self._legacy_blocked: set[Path] = set()
+        self._reader_lock = threading.Lock()
+        self._inflight_reads: dict[Path, "_ReadJob"] = {}
         self._legacy_unreadable: dict[str, dict] = {}
         self.identity_key_path = self.root / "identity.key"
         self.identity_metadata_path = self.root / "identity-key.json"
@@ -535,6 +541,11 @@ class ReceiptStore:
 
         source_identity = self.source_identity(source_locator, local_path=local_path)
         if self._pending_recovery_paths(source_identity):
+            if source_identity in self._legacy_unreadable:
+                raise LegacyReceiptUnreadableError(
+                    f"{_LEGACY_UNREADABLE_STATUS}: pending rewrite recovery cannot be "
+                    "reconciled until the blocked journal file is readable"
+                )
             raise ReceiptRecoveryError(
                 "pending managed rewrite recovery must be reconciled before a new source write"
             )
@@ -643,11 +654,15 @@ class ReceiptStore:
                 if self.root != event_path and self.root not in event_path.parents:
                     raise ValueError("receipt index path escapes the journal root")
                 stage = "read-event"
-                event = _read_json_bounded(event_path, _LEGACY_RECEIPT_READ_TIMEOUT_SECONDS)
+                event = self._read_bounded(event_path)
                 stage = "index-event-match"
                 if not _index_matches_event(index, event, source_identity):
                     raise ValueError("receipt index does not match its journal event")
                 indexed = (event, event_path)
+            except _LegacyReadTimeout:
+                # The head event cannot be read: nothing can be proven, so not complete.
+                self._note_legacy_unreadable(source_identity, event_path)
+                return None
             except (KeyError, OSError, ValueError, json.JSONDecodeError) as exc:
                 errno = getattr(exc, "errno", None)
                 winerror = getattr(exc, "winerror", None)
@@ -656,7 +671,14 @@ class ReceiptStore:
                     f"stage={stage}; cause={type(exc).__name__}; errno={errno}; winerror={winerror}"
                 ) from exc
 
-        candidates = self._complete_events_for_source(source_identity)
+        candidates, incomplete = self._scan_complete_events(
+            source_identity,
+            indexed_path=indexed[1] if indexed is not None else None,
+        )
+        if incomplete:
+            # Never resolve or repair from a partial set: an older readable receipt could
+            # otherwise win while its successor is unreadable.
+            return None
         if indexed is not None:
             candidates.setdefault(indexed[0]["receipt_id"], indexed)
             current, current_path = _resolve_receipt_lineage(
@@ -682,22 +704,34 @@ class ReceiptStore:
         return current
 
     def _complete_events_for_source(self, source_identity: str) -> dict[str, tuple[dict, Path]]:
-        """Load exact COMPLETE candidates, failing on corruption in this source partition."""
+        """Complete candidate set, or raise when a blocked read left it unproven."""
+        candidates, incomplete = self._scan_complete_events(source_identity)
+        if incomplete:
+            raise LegacyReceiptUnreadableError(
+                f"{_LEGACY_UNREADABLE_STATUS}: receipt journal could not be fully read"
+            )
+        return candidates
+
+    def _scan_complete_events(
+        self,
+        source_identity: str,
+        *,
+        indexed_path: Optional[Path] = None,
+    ) -> tuple[dict[str, tuple[dict, Path]], bool]:
+        """Load exact COMPLETE candidates and whether any read was cut short (incomplete)."""
+        incomplete = False
         candidates: dict[str, tuple[dict, Path]] = {}
         source_events = self.events_dir / _digest_value(source_identity)
         partition_paths = (
             list(source_events.rglob("*-complete.json")) if source_events.exists() else []
         )
         for path in partition_paths:
-            if path in self._legacy_blocked:
-                self._note_legacy_unreadable(source_identity, path)
-                continue
             try:
-                event = _read_json_bounded(path, _LEGACY_RECEIPT_READ_TIMEOUT_SECONDS)
+                event = self._read_bounded(path)
             except _LegacyReadTimeout:
                 # Only this source's own partition can hold this file: fail closed for it.
-                self._legacy_blocked.add(path)
                 self._note_legacy_unreadable(source_identity, path)
+                incomplete = True
                 continue
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 raise ReceiptConflictError("source receipt journal is unreadable") from exc
@@ -705,10 +739,18 @@ class ReceiptStore:
                 raise ReceiptConflictError("source receipt journal contains an invalid COMPLETE")
             _add_receipt_candidate(candidates, event, path)
 
-        # Source-scoped events that already form a self-contained lineage cover this source;
-        # the (whole-journal) legacy scan cannot add anything and must not be able to stall it.
-        if partition_paths and _partition_is_self_contained(candidates):
-            return candidates
+        # Skip the (whole-journal) legacy scan only with positive evidence that the partition
+        # accounts for the source's whole lineage: every source-scoped COMPLETE is readable, the
+        # lineage is self-contained and rooted without any predecessor (so the legacy scan at
+        # its creation found nothing), and the current index, if any, points inside the partition.
+        if (
+            not incomplete
+            and partition_paths
+            and indexed_path is not None
+            and source_events in indexed_path.parents
+            and _partition_is_self_contained(candidates, require_rootless=True)
+        ):
+            return candidates, False
 
         own_digest = _digest_value(source_identity)
 
@@ -719,19 +761,11 @@ class ReceiptStore:
             if _is_foreign_partition_path(path, self.events_dir, own_digest):
                 # Written under another source's digest dir: not a legacy event for us.
                 continue
-            if path in self._legacy_blocked:
-                # Already blocked this store: never wait or spawn another reader for it.
-                self._note_legacy_unreadable(source_identity, path)
-                continue
-            if len(self._legacy_blocked) >= _LEGACY_MAX_BLOCKED_READS:
-                # Too many abandoned readers: stop reading; this source is not complete.
-                self._note_legacy_unreadable(source_identity, path)
-                break
             try:
-                event = _read_json_bounded(path, _LEGACY_RECEIPT_READ_TIMEOUT_SECONDS)
+                event = self._read_bounded(path)
             except _LegacyReadTimeout:
-                self._legacy_blocked.add(path)
                 self._note_legacy_unreadable(source_identity, path)
+                incomplete = True
                 continue
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 raise ReceiptConflictError("legacy receipt journal is unreadable") from exc
@@ -749,7 +783,46 @@ class ReceiptStore:
             if not _is_complete_event_for_source(event, source_identity):
                 raise ReceiptConflictError("legacy receipt journal contains an invalid COMPLETE")
             _add_receipt_candidate(candidates, event, path)
-        return candidates
+        return candidates, incomplete
+
+    def _read_bounded(self, path: Path) -> dict:
+        """Read one journal file on a store-admitted daemon worker, bounded by the timeout.
+
+        One lock-protected admission limit covers every entry point. A path already being read
+        reuses the in-flight reader (and is refused at once if it already timed out). The slot is
+        released by the worker thread when it actually exits, not when a caller gives up.
+        """
+        with self._reader_lock:
+            job = self._inflight_reads.get(path)
+            if job is None:
+                if len(self._inflight_reads) >= _LEGACY_MAX_INFLIGHT_READS:
+                    raise _LegacyReadTimeout("journal reader admission limit reached")
+                job = _ReadJob()
+                self._inflight_reads[path] = job
+                threading.Thread(
+                    target=self._run_read,
+                    args=(path, job),
+                    name="mempalace-legacy-receipt-read",
+                    daemon=True,
+                ).start()
+            elif job.timed_out:
+                raise _LegacyReadTimeout("journal file is still blocked")
+        if not job.done.wait(_LEGACY_RECEIPT_READ_TIMEOUT_SECONDS):
+            job.timed_out = True
+            raise _LegacyReadTimeout("journal file did not return within the bounded wait")
+        if job.error is not None:
+            raise job.error
+        return job.value
+
+    def _run_read(self, path: Path, job: "_ReadJob") -> None:
+        try:
+            job.value = _read_json(path)
+        except BaseException as exc:  # noqa: BLE001 - relayed to the waiting callers
+            job.error = exc
+        finally:
+            with self._reader_lock:
+                self._inflight_reads.pop(path, None)
+            job.done.set()
 
     @property
     def legacy_unreadable_sources(self) -> dict[str, dict]:
@@ -823,10 +896,8 @@ class ReceiptStore:
         # a crash happened after COMPLETE publication but before the redundant
         # invalidation file was linked into place.
         for path in self.events_dir.rglob("*-complete.json"):
-            if path in self._legacy_blocked:
-                continue
             try:
-                event = _read_json_bounded(path, _LEGACY_RECEIPT_READ_TIMEOUT_SECONDS)
+                event = self._read_bounded(path)
                 source_identity = event.get("source", {}).get("identity")
                 if not isinstance(source_identity, str) or not _is_complete_event_for_source(
                     event, source_identity
@@ -836,7 +907,6 @@ class ReceiptStore:
                     if record["invalidated_receipt_id"] == receipt_id:
                         records.setdefault(record["invalidation_id"], record)
             except _LegacyReadTimeout:
-                self._legacy_blocked.add(path)
                 continue
             except (OSError, ValueError, json.JSONDecodeError, ReceiptIdentityError):
                 continue
@@ -1069,6 +1139,8 @@ class ReceiptStore:
         if not path.exists():
             return False
         recovery = _load_rewrite_recovery(path, expected_source_identity=source_identity)
+        # Raises (recovery stays pending) when a blocked read leaves the lineage unproven.
+        self._complete_events_for_source(source_identity)
         current = self.find_current(source_identity)
         if current is None or current.get("receipt_id") != receipt_id:
             raise ReceiptRecoveryError(
@@ -1152,9 +1224,14 @@ class ReceiptStore:
 
         plans = []
         for recovery in recoveries:
-            complete = self._complete_events_for_source(recovery.source_identity).get(
-                recovery.receipt_id
-            )
+            try:
+                complete = self._complete_events_for_source(recovery.source_identity).get(
+                    recovery.receipt_id
+                )
+            except LegacyReceiptUnreadableError:
+                # Neither commit nor restore can be proven: leave this recovery pending (fail
+                # closed for this source only) and keep reconciling the others.
+                continue
             current = self.find_current(recovery.source_identity)
             current_id = current.get("receipt_id") if current is not None else None
             if complete is not None:
@@ -4900,29 +4977,14 @@ class _LegacyReadTimeout(TimeoutError):
     """A journal file did not return from open/read within the bounded wait."""
 
 
-def _read_json_bounded(path: Path, timeout: float) -> dict:
-    """``_read_json`` on a daemon worker, abandoned after ``timeout`` seconds.
+class _ReadJob:
+    """One in-flight journal read shared by every caller asking for the same path."""
 
-    A file that blocks below user mode cannot be interrupted; the daemon worker is left
-    behind (callers cap how many) and the caller proceeds without waiting any longer.
-    """
-    outcome: dict[str, Any] = {}
-    done = threading.Event()
-
-    def work() -> None:
-        try:
-            outcome["value"] = _read_json(path)
-        except BaseException as exc:  # noqa: BLE001 - relayed to the waiting caller
-            outcome["error"] = exc
-        finally:
-            done.set()
-
-    threading.Thread(target=work, name="mempalace-legacy-receipt-read", daemon=True).start()
-    if not done.wait(timeout):
-        raise _LegacyReadTimeout("legacy receipt file did not return within the bounded wait")
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome["value"]
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.timed_out = False
+        self.value: dict = {}
+        self.error: Optional[BaseException] = None
 
 
 _PARTITION_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -4942,16 +5004,28 @@ def _is_foreign_partition_path(path: Path, events_dir: Path, own_digest: str) ->
     return first != own_digest and _PARTITION_DIGEST_RE.fullmatch(first) is not None
 
 
-def _partition_is_self_contained(candidates: Mapping[str, tuple[dict, Path]]) -> bool:
-    """True when source-scoped COMPLETEs form a lineage needing no legacy predecessor."""
+def _partition_is_self_contained(
+    candidates: Mapping[str, tuple[dict, Path]],
+    *,
+    require_rootless: bool = False,
+) -> bool:
+    """True when source-scoped COMPLETEs form a lineage needing no legacy predecessor.
+
+    With ``require_rootless`` every lineage root must also declare no predecessor and no
+    legacy-missing-predecessor compatibility, i.e. the lineage began inside the partition.
+    """
     if not candidates:
         return False
     try:
         for event, _ in candidates.values():
-            declared = event.get("relations", {}).get("legacy_missing_predecessor_compatibility")
-            for predecessor in _receipt_predecessor_ids(event):
+            relations = event.get("relations", {})
+            declared = relations.get("legacy_missing_predecessor_compatibility")
+            predecessors = _receipt_predecessor_ids(event)
+            if require_rootless and not predecessors and declared is not None:
+                return False
+            for predecessor in predecessors:
                 if predecessor not in candidates and (
-                    declared != LEGACY_MISSING_PREDECESSOR_COMPATIBILITY
+                    require_rootless or declared != LEGACY_MISSING_PREDECESSOR_COMPATIBILITY
                 ):
                     return False
     except (ReceiptError, ValueError, AttributeError):
@@ -5040,6 +5114,7 @@ __all__ = [
     "RECEIPT_SCHEMA",
     "RECEIPT_STATES",
     "ReceiptConflictError",
+    "LegacyReceiptUnreadableError",
     "ReceiptDurabilityError",
     "ReceiptError",
     "ReceiptIdentityError",
