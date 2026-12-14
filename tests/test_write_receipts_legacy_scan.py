@@ -17,6 +17,11 @@ import pytest
 import mempalace.write_receipts as write_receipts_module
 from mempalace.miner import legacy_unreadable_report_lines, process_file
 from mempalace.write_receipts import ReceiptStore, sha256_bytes
+from test_write_receipts import (
+    _begin_recovery_rewrite,
+    _managed_write_scope,
+    _seed_receipted_recovery_source,
+)
 
 _BOUNDED_SECONDS = 5.0
 _TEST_TIMEOUT = 0.2
@@ -257,88 +262,16 @@ def test_blocked_reader_threads_are_bounded(tmp_path, blocking, monkeypatch):
     assert store.legacy_unreadable_sources[identity]["status"] == _STATUS
 
 
-def test_partitioned_coverage_skips_the_legacy_scan_entirely(tmp_path, blocking):
-    store, run = _store(tmp_path)
-    receipt = _complete(store, run, "logical://partitioned")
-    hang = _hang_file(store)
-    reads = blocking(hang)
-    identity = store.source_identity("logical://partitioned")
-
-    started = time.monotonic()
-    current = store.find_current(identity)
-
-    assert time.monotonic() - started < _TEST_TIMEOUT * 4  # no timeout was ever waited on
-    assert current["receipt_id"] == receipt["receipt_id"]
-    assert reads.calls(hang) == 0
-    assert identity not in store.legacy_unreadable_sources
-    assert not list(store.events_dir.rglob(f"*-{_STATUS}.json"))
-
-
-def test_partition_with_a_legacy_predecessor_still_scans_legacy_events(tmp_path, blocking):
-    store, run = _store(tmp_path)
-    first = _complete(store, run, "logical://chain", b"one")
-    second_run = store.create_run(caller="test-runner", mode="test", config={"fixture": 2})
-    digest = sha256_bytes(b"two")
-    session = store.begin_source(
-        run=second_run,
-        source_locator="logical://chain",
-        source_content_hash=digest,
-        source_version_hash=digest,
-        source_size_bytes=3,
-        adapter_name="fixture",
-        adapter_version="1",
-    )
-    session.supersede(first, reason="source-changed")
-    session.set_expected(drawers=0)
-    second = session.complete(disposition="ZERO_OUTPUT")
-    identity, paths = _event_path(store, "logical://chain")
-    predecessor = next(p for p in paths if p.parent.name == first["receipt_id"])
-    predecessor.unlink()  # the predecessor now lives only in the legacy layout (or is gone)
-    hang = _hang_file(store)
-    reads = blocking(hang)
-
-    candidates, incomplete = store._scan_complete_events(identity)
-
-    assert incomplete
-    assert set(candidates) == {second["receipt_id"]}
-    assert reads.calls(hang) == 1  # self-contained lineage was NOT proven, so the scan ran
-
-
-def test_self_contained_partition_predicate():
-    covered = write_receipts_module._partition_is_self_contained
-    root = "00000000-0000-4000-8000-000000000001"
-    child = "00000000-0000-4000-8000-000000000002"
-    missing = "00000000-0000-4000-8000-000000000003"
-    path = Path("x")
-    assert covered({root: ({"relations": {}}, path)})
-    assert covered(
-        {
-            root: ({"relations": {}}, path),
-            child: ({"relations": {"predecessor_receipt_id": root}}, path),
-        }
-    )
-    assert not covered({})
-    assert not covered({child: ({"relations": {"predecessor_receipt_id": missing}}, path)})
-    assert not covered({child: ({"relations": "malformed"}, path)})
-    compat = {
-        "predecessor_receipt_id": missing,
-        "legacy_missing_predecessor_compatibility": (
-            write_receipts_module.LEGACY_MISSING_PREDECESSOR_COMPATIBILITY
-        ),
-    }
-    assert covered({child: ({"relations": compat}, path)})
-
-
 def test_invalidation_reconstruction_is_bounded_by_the_same_timeout(tmp_path, blocking):
     store, _ = _store(tmp_path)
     hang = _hang_file(store)
     reads = blocking(hang)
 
     started = time.monotonic()
-    records = store.invalidations_for("00000000-0000-4000-8000-0000000000aa")
+    with pytest.raises(write_receipts_module.LegacyReceiptUnreadableError):
+        store.invalidations_for("00000000-0000-4000-8000-0000000000aa")  # never "none"
 
     assert time.monotonic() - started < _BOUNDED_SECONDS
-    assert records == []
     assert reads.calls(hang) == 1
 
 
@@ -496,21 +429,6 @@ def test_foreign_partition_check_is_exact():
     assert not check(Path("elsewhere") / other / "1-complete.json", events, own)
 
 
-def test_rootless_requirement_rejects_any_declared_legacy_predecessor():
-    covered = write_receipts_module._partition_is_self_contained
-    child = "00000000-0000-4000-8000-000000000002"
-    missing = "00000000-0000-4000-8000-000000000003"
-    compat = {
-        "predecessor_receipt_id": missing,
-        "legacy_missing_predecessor_compatibility": (
-            write_receipts_module.LEGACY_MISSING_PREDECESSOR_COMPATIBILITY
-        ),
-    }
-    event = ({"relations": compat}, Path("x"))
-    assert covered({child: event})
-    assert not covered({child: event}, require_rootless=True)
-
-
 def _two_receipts(store, locator):
     first_run = store.create_run(caller="test-runner", mode="test", config={"fixture": 1})
     first = _complete(store, first_run, locator, b"one")
@@ -553,39 +471,6 @@ def test_older_readable_receipt_never_wins_while_its_successor_is_blocked(tmp_pa
     assert not index.exists()
 
 
-def test_legacy_competing_successor_is_not_hidden_by_the_partition(tmp_path):
-    store, _ = _store(tmp_path)
-    first, second = _two_receipts(store, "logical://chain")
-    identity, paths = _event_path(store, "logical://chain")
-    successor = next(p for p in paths if p.parent.name == second["receipt_id"])
-    target = store.events_dir / "legacy-run" / successor.parent.name / successor.name
-    target.parent.mkdir(parents=True)
-    shutil.move(str(successor), str(target))
-    store.set_current(json.loads(target.read_text(encoding="utf-8")), target)
-    # The partition alone (first receipt) looks self-contained and rootless; the legacy
-    # successor lives outside it and the index points there.
-    candidates, incomplete = store._scan_complete_events(identity, indexed_path=target)
-    assert not incomplete
-    assert set(candidates) == {first["receipt_id"], second["receipt_id"]}
-    assert store.find_current(identity)["receipt_id"] == second["receipt_id"]
-
-
-def test_partition_skip_requires_the_index_to_point_inside_the_partition(tmp_path, blocking):
-    store, run = _store(tmp_path)
-    _complete(store, run, "logical://partitioned")
-    identity = store.source_identity("logical://partitioned")
-    hang = _hang_file(store)
-    reads = blocking(hang)
-
-    store.find_current(identity)
-    assert reads.calls(hang) == 0  # index inside the partition: scan skipped
-
-    index = store.sources_dir / f"{write_receipts_module._digest_value(identity)}.json"
-    index.unlink()
-    assert store.find_current(identity) is None  # no recorded evidence: scanned, blocked, closed
-    assert reads.calls(hang) == 1
-
-
 def test_one_admission_limit_bounds_readers_across_entry_points(tmp_path, blocking, monkeypatch):
     store, run = _store(tmp_path)
     _complete(store, run, "logical://indexed")
@@ -594,7 +479,8 @@ def test_one_admission_limit_bounds_readers_across_entry_points(tmp_path, blocki
     reads = blocking(legacy, indexed_target)
     monkeypatch.setattr(write_receipts_module, "_LEGACY_MAX_INFLIGHT_READS", 1)
 
-    store.invalidations_for("00000000-0000-4000-8000-0000000000aa")
+    with pytest.raises(write_receipts_module.LegacyReceiptUnreadableError):
+        store.invalidations_for("00000000-0000-4000-8000-0000000000aa")
     first_calls = reads.total()
     assert first_calls == 1  # one reader admitted; it is still blocked and holds the slot
     assert len(store._inflight_reads) == 1
@@ -679,3 +565,178 @@ def test_remine_with_a_real_timeout_and_the_blocked_receipt_present_never_duplic
 def _event_path_for_identity(store, identity):
     digest = write_receipts_module._digest_value(identity)
     return sorted((store.events_dir / digest).rglob("*-complete.json"))
+
+
+# --- the partition never proves the legacy layout is empty -------------------------------
+
+
+def _open_session(store, locator, tag, supersede=None):
+    run = store.create_run(caller="test-runner", mode="test", config={"fixture": tag})
+    digest = sha256_bytes(f"content-{tag}".encode())
+    session = store.begin_source(
+        run=run,
+        source_locator=locator,
+        source_content_hash=digest,
+        source_version_hash=digest,
+        source_size_bytes=3,
+        adapter_name="fixture",
+        adapter_version="1",
+    )
+    if supersede is not None:
+        session.supersede(supersede, reason="source-changed")
+    session.set_expected(drawers=0)
+    return session
+
+
+def _move_to_legacy(store, identity, receipt_id):
+    (path,) = [p for p in _event_path_for_identity(store, identity) if p.parent.name == receipt_id]
+    target = store.events_dir / "legacy-run" / path.parent.name / path.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(path), str(target))
+    return target
+
+
+def _point_index_at(store, identity, receipt):
+    (path,) = [
+        p
+        for p in _event_path_for_identity(store, identity)
+        if p.parent.name == receipt["receipt_id"]
+    ]
+    store.set_current(receipt, path)
+
+
+def test_legacy_second_head_outside_the_partition_is_never_hidden(tmp_path):
+    store, _ = _store(tmp_path)
+    locator = "logical://two-heads"
+    first_session = _open_session(store, locator, 1)
+    second_session = _open_session(store, locator, 2)  # a second rootless head
+    first = first_session.complete(disposition="ZERO_OUTPUT")
+    second = second_session.complete(disposition="ZERO_OUTPUT")
+    identity = store.source_identity(locator)
+    _move_to_legacy(store, identity, second["receipt_id"])  # legacy head, outside the partition
+    _point_index_at(store, identity, first)  # the index points inside the partition
+
+    with pytest.raises(write_receipts_module.ReceiptConflictError):
+        store.find_current(identity)
+    with pytest.raises(write_receipts_module.ReceiptConflictError):
+        store.find_current_read_only(identity)
+
+
+def test_unindexed_legacy_competing_successor_is_never_hidden(tmp_path):
+    store, _ = _store(tmp_path)
+    locator = "logical://fork"
+    root = _open_session(store, locator, 1).complete(disposition="ZERO_OUTPUT")
+    in_partition = _open_session(store, locator, 2, supersede=root)
+    competing = _open_session(store, locator, 3, supersede=root)
+    kept = in_partition.complete(disposition="ZERO_OUTPUT")
+    legacy = competing.complete(disposition="ZERO_OUTPUT")
+    identity = store.source_identity(locator)
+    _move_to_legacy(store, identity, legacy["receipt_id"])
+    _point_index_at(store, identity, kept)  # no set_current ever reached the legacy successor
+
+    with pytest.raises(write_receipts_module.ReceiptConflictError):
+        store.find_current(identity)
+
+
+def test_unindexed_legacy_successor_of_the_indexed_head_is_not_skipped(tmp_path):
+    store, _ = _store(tmp_path)
+    locator = "logical://successor"
+    root = _open_session(store, locator, 1).complete(disposition="ZERO_OUTPUT")
+    successor = _open_session(store, locator, 2, supersede=root).complete(disposition="ZERO_OUTPUT")
+    identity = store.source_identity(locator)
+    _move_to_legacy(store, identity, successor["receipt_id"])
+    _point_index_at(store, identity, root)
+
+    assert store.find_current_read_only(identity)["receipt_id"] == successor["receipt_id"]
+
+
+def test_unreadable_file_outside_the_partition_fails_closed_even_for_a_clean_partition(
+    tmp_path, blocking
+):
+    store, run = _store(tmp_path)
+    _complete(store, run, "logical://clean")
+    identity = store.source_identity("logical://clean")
+    hang = _hang_file(store)
+    reads = blocking(hang)
+
+    assert store.find_current(identity) is None  # never COMPLETE: the file could be a head
+    assert reads.calls(hang) == 1
+    assert store.legacy_unreadable_sources[identity]["status"] == _STATUS
+
+
+def test_the_scan_stops_after_the_first_timeout_once_incomplete(tmp_path, blocking):
+    store, _ = _store(tmp_path)
+    first = _hang_file(store, "a")
+    second = _hang_file(store, "b")
+    third = _hang_file(store, "c")
+    reads = blocking(first, second, third)
+    identity = store.source_identity("logical://nothing")
+
+    started = time.monotonic()
+    candidates, incomplete = store._scan_complete_events(identity)
+
+    assert incomplete and candidates == {}
+    assert time.monotonic() - started < _TEST_TIMEOUT * 4  # one wait, not one per file
+    assert reads.total() == 1
+    assert len(store._inflight_reads) == 1
+
+
+def test_a_reader_that_cannot_start_leaves_no_slot_behind(tmp_path, monkeypatch):
+    store, _ = _store(tmp_path)
+    path = _hang_file(store)
+
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    with pytest.raises(write_receipts_module._LegacyReadTimeout):
+        store._read_bounded(path)
+
+    assert store._inflight_reads == {}  # failing closed, but the admission slot is not leaked
+    monkeypatch.undo()
+    assert store._read_bounded(path) == {}
+
+
+def _rewrite_with_blocked_complete(tmp_path, blocking):
+    palace, store, collection, locator, baseline, snapshot = _seed_receipted_recovery_source(
+        tmp_path
+    )
+    rewrite, recovery_path = _begin_recovery_rewrite(store, locator, baseline, snapshot)
+    collection.delete(ids=list(snapshot.ids))
+    rewrite.set_expected(drawers=0)
+    rewrite.complete()
+    reopened = ReceiptStore(palace)
+    identity = baseline["source"]["identity"]
+    (blocked,) = [
+        p
+        for p in reopened.events_dir.rglob("*-complete.json")
+        if p.parent.name == rewrite.receipt_id
+    ]
+    return reopened, collection, identity, rewrite, recovery_path, blocking(blocked)
+
+
+def test_reconcile_leaves_the_recovery_pending_when_the_journal_is_unreadable(tmp_path, blocking):
+    reopened, collection, identity, rewrite, recovery_path, reads = _rewrite_with_blocked_complete(
+        tmp_path, blocking
+    )
+
+    with _managed_write_scope(reopened):
+        outcomes = reopened.reconcile_pending_rewrites({"drawers": collection})
+
+    assert outcomes == ()  # neither commit nor restore can be proven
+    assert recovery_path.exists()
+    assert reopened.legacy_unreadable_sources[identity]["status"] == _STATUS
+    assert reads.total() == 1  # the shared in-flight reader is reused, not restarted
+
+
+def test_finalize_raises_and_keeps_the_recovery_when_the_journal_is_unreadable(tmp_path, blocking):
+    reopened, collection, identity, rewrite, recovery_path, _ = _rewrite_with_blocked_complete(
+        tmp_path, blocking
+    )
+
+    with _managed_write_scope(reopened):
+        with pytest.raises(write_receipts_module.LegacyReceiptUnreadableError):
+            reopened.finalize_rewrite_recovery(
+                identity, rewrite.receipt_id, collections={"drawers": collection}
+            )
+    assert recovery_path.exists()
