@@ -143,6 +143,13 @@ def blocking(monkeypatch):
             thread.join(max(0.0, deadline - time.monotonic()))
 
 
+def _assert_unreadable(store, identity):
+    """Write-path lookup raises; the reporting lookup returns None for the same state."""
+    with pytest.raises(write_receipts_module.LegacyReceiptUnreadableError):
+        store.find_current(identity)
+    assert store.find_current_read_only(identity) is None
+
+
 def _store(tmp_path):
     store = ReceiptStore(tmp_path / "palace")
     run = store.create_run(caller="test-runner", mode="test", config={"fixture": 1})
@@ -200,7 +207,7 @@ def test_blocking_legacy_file_is_bounded_and_fails_closed_for_that_source(tmp_pa
     assert time.monotonic() - started < _BOUNDED_SECONDS
     assert candidates == {}
     assert incomplete
-    assert store.find_current(identity) is None  # not complete -> fails closed to a re-mine
+    _assert_unreadable(store, identity)  # not complete -> fails closed to a re-mine
     assert reads.calls(hang) == 1  # the blocked file is never re-opened by later scans
     flagged = store.legacy_unreadable_sources[identity]
     assert flagged["status"] == _STATUS
@@ -226,7 +233,7 @@ def test_unreadable_legacy_file_makes_a_source_not_complete_not_complete_from_a_
     before = index.read_bytes()
 
     started = time.monotonic()
-    current = store.find_current(identity)
+    current = store.find_current_read_only(identity)
 
     assert time.monotonic() - started < _BOUNDED_SECONDS
     assert current is None  # an unreadable legacy file leaves the source unproven: not complete
@@ -395,7 +402,7 @@ def test_blocking_file_under_the_sources_own_partition_fails_closed_for_it_only(
 
     started = time.monotonic()
     assert store._scan_complete_events(owner) == ({}, True)
-    assert store.find_current(owner) is None
+    _assert_unreadable(store, owner)
     assert store._scan_complete_events(other) == ({}, False)
 
     assert time.monotonic() - started < _BOUNDED_SECONDS
@@ -457,8 +464,9 @@ def test_older_readable_receipt_never_wins_while_its_successor_is_blocked(tmp_pa
     reads = blocking(successor)
 
     started = time.monotonic()
-    current = store.find_current(identity)  # index points at the blocked successor
-    again = store.find_current(identity)
+    current = store.find_current_read_only(identity)  # index points at the blocked successor
+    again = store.find_current_read_only(identity)
+    _assert_unreadable(store, identity)  # the write-path lookup raises instead
 
     assert time.monotonic() - started < _BOUNDED_SECONDS
     assert current is None and again is None  # never the older readable first receipt
@@ -467,7 +475,7 @@ def test_older_readable_receipt_never_wins_while_its_successor_is_blocked(tmp_pa
     assert first["receipt_id"] != second["receipt_id"]
 
     index.unlink()  # no index: the scan itself must not resolve/repair from a partial set
-    assert store.find_current(identity) is None
+    _assert_unreadable(store, identity)
     assert not index.exists()
 
 
@@ -485,7 +493,7 @@ def test_one_admission_limit_bounds_readers_across_entry_points(tmp_path, blocki
     assert first_calls == 1  # one reader admitted; it is still blocked and holds the slot
     assert len(store._inflight_reads) == 1
 
-    assert store.find_current(identity) is None  # indexed entry point: refused, not started
+    _assert_unreadable(store, identity)  # indexed entry point: refused, not started
     assert store._scan_complete_events(store.source_identity("logical://x"))[1]
     assert reads.total() == first_calls  # no entry point started another reader
     assert len(store._inflight_reads) == 1
@@ -659,7 +667,7 @@ def test_unreadable_file_outside_the_partition_fails_closed_even_for_a_clean_par
     hang = _hang_file(store)
     reads = blocking(hang)
 
-    assert store.find_current(identity) is None  # never COMPLETE: the file could be a head
+    _assert_unreadable(store, identity)  # never COMPLETE: the file could be a head
     assert reads.calls(hang) == 1
     assert store.legacy_unreadable_sources[identity]["status"] == _STATUS
 
@@ -821,3 +829,56 @@ def test_reconcile_never_restores_when_the_second_head_lookup_is_unreadable(tmp_
     assert baseline["source"]["identity"] in reopened.legacy_unreadable_sources
     assert _journal_events(reopened) == events_before
     assert collection.rows == rows_before
+
+
+def test_a_later_lookup_that_times_out_before_the_purge_never_reads_as_absent(tmp_path, blocking):
+    project = tmp_path / "project"
+    project.mkdir()
+    source = project / "later.md"
+    source.write_text(
+        "\n".join(f"later detail {i} with enough context to chunk" for i in range(90)),
+        encoding="utf-8",
+    )
+    store, first_run = _store(tmp_path)
+    collection = _MemoryCollection()
+    kwargs = {
+        "filepath": source,
+        "project_path": project,
+        "collection": collection,
+        "wing": "project",
+        "rooms": [{"name": "general", "description": "general"}],
+        "agent": "test-runner",
+        "dry_run": False,
+        "receipt_store": store,
+    }
+    process_file(receipt_run=first_run, **kwargs)
+    rows_before = copy.deepcopy(collection.rows)
+    identity = store.source_identity(str(source), local_path=True)
+    (head,) = _event_path_for_identity(store, identity)
+    completes_before = _journal_events(store)
+    reads = blocking()
+    guarded = write_receipts_module._read_json
+    seen = {"count": 0}
+
+    def block_after_begin_source(path):
+        if Path(path) == head:
+            seen["count"] += 1
+            if seen["count"] == 3:  # begin_source's lookup read it twice (index + scan)
+                reads.blocked.add(head)
+                reads.attempts[head] = 0
+        return guarded(path)
+
+    write_receipts_module._read_json = block_after_begin_source
+    try:
+        second_run = store.create_run(caller="test-runner", mode="test", config={"fixture": 1})
+        with pytest.raises(write_receipts_module.LegacyReceiptUnreadableError):
+            process_file(receipt_run=second_run, **kwargs)
+    finally:
+        write_receipts_module._read_json = guarded
+
+    assert seen["count"] >= 3  # the first lookup succeeded; a later one is the one that blocked
+    assert reads.calls(head) == 1
+    assert [e for e in _journal_events(store) if e.endswith("-complete.json")] == [
+        e for e in completes_before if e.endswith("-complete.json")
+    ]  # no new COMPLETE
+    assert collection.rows == rows_before  # nothing purged or republished

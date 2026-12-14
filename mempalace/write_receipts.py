@@ -549,14 +549,9 @@ class ReceiptStore:
             raise ReceiptRecoveryError(
                 "pending managed rewrite recovery must be reconciled before a new source write"
             )
+        # Raises LegacyReceiptUnreadableError (before START) on an unreadable head or an
+        # incomplete scan, so a missing receipt here really is a missing receipt.
         previous_complete = self.find_current(source_identity)
-        if previous_complete is None and source_identity in self._legacy_unreadable:
-            # An unreadable head or an incomplete scan looks like "no receipt": never start a
-            # write (and so never purge or republish) from an unproven lineage.
-            raise LegacyReceiptUnreadableError(
-                f"{_LEGACY_UNREADABLE_STATUS}: receipt lineage could not be read, so a new "
-                "source write cannot start"
-            )
         source = {
             "identity": source_identity,
             "content_hash": source_content_hash,
@@ -603,13 +598,19 @@ class ReceiptStore:
         version_digest: Optional[str] = None,
         config_digest: Optional[str] = None,
     ) -> Optional[dict]:
-        """Return the atomic current-index head, repairing only an unambiguous lineage."""
+        """Return the atomic current-index head, repairing only an unambiguous lineage.
+
+        Write-path lookup: an unreadable head or an incomplete journal scan raises
+        ``LegacyReceiptUnreadableError`` rather than returning None, because None means
+        "no receipt" and a caller would go on to purge or republish from it.
+        """
         return self._find_current(
             source_identity,
             content_hash=content_hash,
             version_digest=version_digest,
             config_digest=config_digest,
             repair_index=True,
+            fail_closed=True,
         )
 
     def find_current_read_only(
@@ -620,13 +621,17 @@ class ReceiptStore:
         version_digest: Optional[str] = None,
         config_digest: Optional[str] = None,
     ) -> Optional[dict]:
-        """Resolve the authoritative lineage head without repairing journal state."""
+        """Resolve the authoritative lineage head without repairing journal state.
+
+        Reporting lookup: an unreadable head or incomplete scan is noted and returns None.
+        """
         return self._find_current(
             source_identity,
             content_hash=content_hash,
             version_digest=version_digest,
             config_digest=config_digest,
             repair_index=False,
+            fail_closed=False,
         )
 
     def _find_current(
@@ -637,6 +642,7 @@ class ReceiptStore:
         version_digest: Optional[str],
         config_digest: Optional[str],
         repair_index: bool,
+        fail_closed: bool,
     ) -> Optional[dict]:
         _require_hmac(source_identity, "source identity")
         if content_hash is not None:
@@ -670,7 +676,7 @@ class ReceiptStore:
             except _LegacyReadTimeout:
                 # The head event cannot be read: nothing can be proven, so not complete.
                 self._note_legacy_unreadable(source_identity, event_path)
-                return None
+                return self._unreadable_result(fail_closed)
             except (KeyError, OSError, ValueError, json.JSONDecodeError) as exc:
                 errno = getattr(exc, "errno", None)
                 winerror = getattr(exc, "winerror", None)
@@ -683,7 +689,7 @@ class ReceiptStore:
         if incomplete:
             # Never resolve or repair from a partial set: an older readable receipt could
             # otherwise win while its successor is unreadable.
-            return None
+            return self._unreadable_result(fail_closed)
         if indexed is not None:
             candidates.setdefault(indexed[0]["receipt_id"], indexed)
             current, current_path = _resolve_receipt_lineage(
@@ -707,6 +713,15 @@ class ReceiptStore:
         if config_digest is not None and producer["config"]["digest"] != config_digest:
             return None
         return current
+
+    @staticmethod
+    def _unreadable_result(fail_closed: bool) -> None:
+        """Not complete: raise on write paths, return None on reporting paths."""
+        if fail_closed:
+            raise LegacyReceiptUnreadableError(
+                f"{_LEGACY_UNREADABLE_STATUS}: receipt lineage could not be fully read"
+            )
+        return None
 
     def _complete_events_for_source(self, source_identity: str) -> dict[str, tuple[dict, Path]]:
         """Complete candidate set, or raise when a blocked read left it unproven."""
@@ -1239,8 +1254,9 @@ class ReceiptStore:
                 # Neither commit nor restore can be proven: leave this recovery pending (fail
                 # closed for this source only) and keep reconciling the others.
                 continue
-            current = self.find_current(recovery.source_identity)
-            if current is None and recovery.source_identity in self._legacy_unreadable:
+            try:
+                current = self.find_current(recovery.source_identity)
+            except LegacyReceiptUnreadableError:
                 # An unreadable head is not "no head": restore cannot be proven either.
                 continue
             current_id = current.get("receipt_id") if current is not None else None
