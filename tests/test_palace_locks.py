@@ -202,6 +202,65 @@ def test_legacy_path_lock_blocks_the_file_identity_lock(tmp_path, monkeypatch):
         held.close()
 
 
+def test_a_symlink_spelling_shares_the_legacy_lock_with_the_canonical_path(tmp_path, monkeypatch):
+    """Old and new writers exclude each other when realpath collapses their spellings.
+
+    The legacy name is one string, ``normcase(realpath)``. A symlink and the
+    directory it names produce that same string, so each side blocks the other.
+    A spelling whose realpath text differs is outside this lock.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    link = tmp_path / "via-link"
+    link.symlink_to(palace, target_is_directory=True)
+    via_link = _legacy_palace_lock_path(tmp_path, str(link))
+    via_palace = _legacy_palace_lock_path(tmp_path, str(palace))
+    assert via_link == via_palace
+
+    os.makedirs(os.path.dirname(via_link), exist_ok=True)
+    held = open(via_link, "w")
+    try:
+        _lock_fd_exclusive_nb(held.fileno())
+        with pytest.raises(MineAlreadyRunning):
+            with mine_palace_lock(str(palace)):
+                pass
+    finally:
+        _unlock_fd(held.fileno())
+        held.close()
+
+    with mine_palace_lock(str(link)):
+        probe = open(via_palace, "a+")
+        try:
+            with pytest.raises(OSError):
+                _lock_fd_exclusive_nb(probe.fileno())
+        finally:
+            probe.close()
+
+
+def test_a_relative_spelling_shares_the_legacy_lock_with_the_absolute_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    monkeypatch.chdir(tmp_path)
+    relative = _legacy_palace_lock_path(tmp_path, "palace")
+    absolute = _legacy_palace_lock_path(tmp_path, str(palace))
+    assert relative == absolute
+
+    os.makedirs(os.path.dirname(relative), exist_ok=True)
+    held = open(relative, "w")
+    try:
+        _lock_fd_exclusive_nb(held.fileno())
+        with pytest.raises(MineAlreadyRunning):
+            with mine_palace_lock(str(palace)):
+                pass
+    finally:
+        _unlock_fd(held.fileno())
+        held.close()
+
+
 def test_file_identity_lock_also_holds_the_legacy_path_lock(tmp_path, monkeypatch):
     """While a current writer holds the palace, an old release cannot take its lock."""
     monkeypatch.setenv("HOME", str(tmp_path))

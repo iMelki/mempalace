@@ -478,9 +478,15 @@ def legacy_palace_lock_digest(resolved_path: str) -> str:
     """Lock name used before file-identity keys.
 
     Those releases name the palace lock ``sha256(normcase(realpath(path)))[:16]``.
-    A process still running one of them takes only that file. Current writers take
-    it and the file-identity lock, legacy name first, so the two generations cannot
-    both hold the palace.
+    That is one spelling. A relative path, a symlink, and the absolute path share
+    it when ``realpath`` returns the same string. A process still running one of
+    those releases takes only that file. Current writers take it and the
+    file-identity lock, legacy name first.
+
+    An older process whose path does not ``realpath`` to this same string has a
+    different legacy name for the same directory. That split is the old lock's
+    own limit. Drain those processes before the file-identity lock is treated as
+    the only exclusion boundary.
     """
     return hashlib.sha256(os.path.normcase(resolved_path).encode()).hexdigest()[:16]
 
@@ -567,7 +573,9 @@ def mine_palace_lock(palace_path, *, create: bool = True):
     current process and a process still running the previous release would otherwise
     both hold "the" palace lock. This takes the legacy path lock first and the
     file-identity lock second, and it does not enter the body until both are held.
-    The order is fixed so two current processes cannot deadlock on the pair.
+    The legacy name is ``normcase(realpath)`` of the settled directory, the one
+    spelling an older release computes when its path resolves here. The order is
+    fixed so two current processes cannot deadlock on the pair.
 
     Its lock-path sentinel persists for the same reason as ``mine_lock``:
     deleting a path while another process may still have the previous file
