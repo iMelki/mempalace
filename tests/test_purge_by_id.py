@@ -1099,3 +1099,193 @@ def test_reconcile_computes_every_collections_restore_set_before_mutating_any(tm
             )
 
     assert not {"row-0", "row-1", "row-2"} & set(collection.rows)  # drawers not restored
+
+
+def test_purge_reuses_a_one_shot_source_alias_iterator(tmp_path):
+    """A generator of aliases is read once and reused for every selector check."""
+    source = tmp_path / "source.txt"
+    source.write_text("hello source", encoding="utf-8")
+    link = tmp_path / "alias-source.txt"
+    link.symlink_to(source.name)
+    canonical = write_receipts_module.canonical_source_locator(str(source), local_path=True)
+    alias = str(link)
+    bare = write_receipts_module._validated_source_aliases(
+        canonical, local_path=True, source_aliases=()
+    )
+    widened = write_receipts_module._validated_source_aliases(
+        canonical, local_path=True, source_aliases=(alias,)
+    )
+    assert tuple(widened) != tuple(bare)
+
+    _, store, run = _store_and_run(tmp_path)
+    source_hash = sha256_bytes(source.read_bytes())
+    session = store.begin_source(
+        run=run,
+        source_locator=canonical,
+        source_content_hash=source_hash,
+        source_version_hash=source_hash,
+        source_size_bytes=source.stat().st_size,
+        adapter_name="alias-fixture",
+        adapter_version="1",
+        local_path=True,
+    )
+    collection = _MemoryCollection()
+    document = "durable baseline row"
+    metadata = stamp_output_metadata({"source_file": canonical}, session, document)
+    collection.upsert(documents=[document], ids=["baseline-row"], metadatas=[metadata])
+    session.record_output("baseline-row", document)
+    session.set_expected(drawers=1)
+    baseline = session.complete()
+    snapshot = snapshot_managed_source_rows(
+        collection,
+        source_file=canonical,
+        source_identity=baseline["source"]["identity"],
+        local_path=True,
+        source_aliases=(alias,),
+    )
+    rewrite = store.create_run(caller="test-runner", mode="test", config={"fixture": 2})
+    replacement_hash = sha256_bytes(b"replacement source")
+    rewrite_session = store.begin_source(
+        run=rewrite,
+        source_locator=canonical,
+        source_content_hash=replacement_hash,
+        source_version_hash=replacement_hash,
+        source_size_bytes=18,
+        adapter_name="alias-fixture",
+        adapter_version="1",
+        local_path=True,
+    )
+    rewrite_session.supersede(baseline, reason="test-rewrite")
+    recovery_path = store.prepare_rewrite_recovery(
+        session=rewrite_session,
+        snapshots={"drawers": snapshot},
+        source_file=canonical,
+        local_path=True,
+        source_aliases=(alias,),
+        previous_receipt=baseline,
+    )
+
+    def aliases():
+        yield alias
+
+    with _managed_write_scope(store):
+        deleted = purge_managed_source_snapshot(
+            collection,
+            snapshot,
+            recovery_path=recovery_path,
+            collection_name="drawers",
+            source_file=canonical,
+            source_identity=baseline["source"]["identity"],
+            local_path=True,
+            source_aliases=aliases(),
+        )
+    assert deleted == ["baseline-row"]
+
+
+def test_a_purge_rejected_for_scope_does_not_reset_a_recorded_plan(tmp_path):
+    store, collection, source_locator, baseline, snapshot, recovery_path = _legacy_source(
+        tmp_path, "legacy"
+    )
+    recovery = write_receipts_module._load_rewrite_recovery(
+        recovery_path, expected_source_identity=baseline["source"]["identity"]
+    )
+    assert write_receipts_module._write_purge_entry(
+        recovery_path,
+        receipt_id=recovery.receipt_id,
+        source_identity=recovery.source_identity,
+        collection_name="drawers",
+        state="planned",
+        planned=["baseline-row"],
+    )
+    write_receipts_module._PURGE_STATE.pop(str(recovery_path), None)
+
+    with pytest.raises(ReceiptRecoveryError, match="exclusive palace write scope"):
+        purge_managed_source_snapshot(
+            collection,
+            snapshot,
+            recovery_path=recovery_path,
+            collection_name="drawers",
+            source_file=source_locator,
+            source_identity=baseline["source"]["identity"],
+            local_path=False,
+        )
+
+    status, collections = write_receipts_module._read_purge_record(
+        write_receipts_module._purge_record_path(recovery_path),
+        receipt_id=recovery.receipt_id,
+        source_identity=recovery.source_identity,
+    )
+    assert status == "ok"
+    assert collections["drawers"] == {"state": "planned", "planned": ["baseline-row"]}
+    assert write_receipts_module._PURGE_STATE.get(str(recovery_path)) != "started"
+
+
+def test_rollback_delete_does_not_erase_replaced_by_output(tmp_path):
+    """Rollback deletes through the same hold publisher as a forward purge.
+
+    An interrupted row with no version pin is held, and publishing that hold used to
+    replace the collection entry, dropping replaced_by_output recorded for the rewrite.
+    """
+    from mempalace.palace import mine_palace_lock
+
+    store, collection, source_locator, baseline, snapshot, recovery_path = _legacy_source(
+        tmp_path, "bare"
+    )
+    recovery = write_receipts_module._load_rewrite_recovery(
+        recovery_path, expected_source_identity=baseline["source"]["identity"]
+    )
+    stored = recovery.snapshots["drawers"]
+    digest = write_receipts_module._snapshot_payload(stored)["manifest_digest"]
+    document, metadata = collection.rows["baseline-row"]
+    hold_path = recovery_path.with_name(recovery_path.name + ".hold")
+    write_receipts_module._store_hold_collections(
+        hold_path,
+        receipt_id=recovery.receipt_id,
+        source_identity=recovery.source_identity,
+        collections={
+            "drawers": {
+                "snapshot_digest": digest,
+                "kind": "legacy-skip",
+                "reason": "recorded before the interrupted row was seen",
+                "item_ids": ["baseline-row"],
+                "replaced_by_output": {
+                    "baseline-row": {
+                        "state": "replaced-by-output",
+                        "source_file": source_locator,
+                        "document": document,
+                        "metadata": dict(metadata),
+                        "embedding": None,
+                    }
+                },
+            }
+        },
+    )
+    current = write_receipts_module._collection_rows_for_ids(
+        collection, ["baseline-row"], include_embeddings=True
+    )
+    expected = write_receipts_module._validated_collection_row(
+        "baseline-row", current["baseline-row"]
+    )
+
+    with write_receipts_module.managed_write_scope(
+        store.palace_path, lock_factory=mine_palace_lock
+    ) as scope:
+        capability = write_receipts_module._ManagedPurgeCapability(
+            authority=write_receipts_module._PURGE_AUTHORITY,
+            lock_nonce=scope.nonce,
+            palace_path=scope.palace_path,
+            collection_identity=id(collection),
+            recovery_path=recovery_path,
+            receipt_id=recovery.receipt_id,
+            source_identity=recovery.source_identity,
+            collection_name="drawers",
+            snapshot_digest=digest,
+            rows=(expected,),
+        )
+        # What rollback_managed_source_rows calls. forward stays false.
+        write_receipts_module._delete_validated_collection_rows(collection, capability)
+
+    entry = json.loads(hold_path.read_text(encoding="utf-8"))["collections"]["drawers"]
+    replaced = entry["replaced_by_output"]["baseline-row"]
+    assert replaced["state"] == "replaced-by-output"
+    assert replaced["document"] == document

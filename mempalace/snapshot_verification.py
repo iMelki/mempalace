@@ -123,14 +123,22 @@ def isolated_tree(tree, boundary):
             no_links(Path(directory) / name, boundary)
 
 
-def outside_live(root, live):
-    """A resolved backup boundary may never be equal to or below live storage."""
-    if root == live or live in root.parents:
-        raise PalaceSnapshotError("backup root is inside live palace storage")
+def outside_live(root, live, *, allow_ancestor: bool = False):
+    """A resolved backup boundary may never equal or sit inside live storage.
+
+    A boundary that contains the palace is rejected too, unless ``allow_ancestor``
+    is set. Weekly verification sets it: the configured backup root may be an
+    ancestor of the palace, and the selected generation is checked on its own.
+    Staging does not. A staging directory or staged tree that contains the palace
+    would treat live files as part of the copy.
+    """
+    contains_live = root in live.parents
+    if root == live or live in root.parents or (contains_live and not allow_ancestor):
+        raise PalaceSnapshotError("backup root overlaps live palace storage")
 
 
 def read_generation(path, root):
-    from .backup_snapshot import SNAPSHOT_RECEIPT_SCHEMA
+    from .backup_snapshot import accepted_snapshot_receipt_schema
 
     no_links(path, root)
     if not path.parent.is_dir() or not path.is_file():
@@ -138,7 +146,7 @@ def read_generation(path, root):
     receipt = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(receipt, dict):
         raise PalaceSnapshotError("snapshot receipt is not an object")
-    if receipt.get("schema") != SNAPSHOT_RECEIPT_SCHEMA:
+    if not accepted_snapshot_receipt_schema(receipt.get("schema")):
         raise PalaceSnapshotError("unexpected snapshot receipt schema")
     if receipt.get("status") != "complete":
         return None
@@ -295,14 +303,15 @@ def verify_weekly_snapshot(backup_root, *, palace_path, budget_seconds=7200):
     # generation as the fallback destination for a scan failure.
     root = Path(backup_root).expanduser().resolve(strict=True)
     live = Path(palace_path).expanduser().resolve()
-    outside_live(root, live)
+    # The configured root may contain the palace. The selected generation may not.
+    outside_live(root, live, allow_ancestor=True)
     target = root / WEEKLY_FILENAME
     result = weekly_result(budget_seconds)
     recorded_live = None
     try:
         path, snapshot = latest_snapshot(root, scan_errors=result["scanErrors"], deadline=deadline)
         recorded_live = Path(snapshot["palaceRoot"]).expanduser().resolve()
-        outside_live(root, recorded_live)
+        outside_live(root, recorded_live, allow_ancestor=True)
         # The root may be an ancestor of live storage, so the selected
         # generation itself must be checked before it becomes the sidecar
         # destination; otherwise a refusal would still write inside live.
@@ -337,7 +346,7 @@ def verify_weekly_snapshot(backup_root, *, palace_path, budget_seconds=7200):
     result["scanErrorCount"] = len(result["scanErrors"])
     result["finishedAt"] = utc_now()
     if recorded_live is not None:
-        outside_live(root, recorded_live)
+        outside_live(root, recorded_live, allow_ancestor=True)
     save_weekly_result(target, root, result)
     return result
 
@@ -420,7 +429,10 @@ def _weekly_status(receipt_path, snapshot, warnings):
             return failure
         if weekly.get("snapshotReceiptSha256") != expected:
             raise ValueError("weekly snapshot receipt identity mismatch")
-        entries = snapshot.get("contentIdentity", {}).get("files", [])
+        identity = snapshot.get("contentIdentity")
+        if not isinstance(identity, dict):
+            raise ValueError("snapshot contentIdentity is missing")
+        entries = identity.get("files") or []
         database_hash = next(e["sha256"] for e in entries if e["relativePath"] == "chroma.sqlite3")
         if weekly.get("status") != "complete" or weekly.get("integrityCheck") != "ok":
             return {"status": "failed", "problem": weekly.get("message", "full check incomplete")}

@@ -853,6 +853,7 @@ def cmd_backup_snapshot(args):
     import json
 
     from .backup_snapshot import (
+        SNAPSHOT_RECEIPT_SCHEMA,
         PalaceSnapshotError,
         _print,
         stage_palace_snapshot,
@@ -894,7 +895,7 @@ def cmd_backup_snapshot(args):
             print(
                 json.dumps(
                     {
-                        "schema": "mempalace-backup-snapshot-receipt/v1",
+                        "schema": SNAPSHOT_RECEIPT_SCHEMA,
                         "status": "error",
                         "leaseProven": False,
                         "snapshotConsistencyProven": False,
@@ -1891,6 +1892,12 @@ def main():
         "variants": cmd_variants,
         "exclusions": cmd_exclusions,
     }
+    if args.command == "repair-status":
+        # Read-only. Importing the write-lock helper loads the palace, and the
+        # palace loads chromadb. repair-status has to run when chromadb cannot.
+        dispatch[args.command](args)
+        return
+
     from .palace import exit_75_when_write_locked
 
     with exit_75_when_write_locked():
