@@ -30,6 +30,7 @@ Usage (from CLI):
 """
 
 import argparse
+import functools
 import json
 import os
 import pickle
@@ -38,8 +39,6 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
-
-from .palace import exit_75_when_write_locked, writes_under_palace_lock
 
 COLLECTION_NAME = "mempalace_drawers"
 CLOSETS_COLLECTION_NAME = "mempalace_closets"
@@ -1497,7 +1496,22 @@ def _read_sidecar_seq_ids(sidecar_path: str) -> dict[str, int]:
     return out
 
 
-@writes_under_palace_lock("repair --mode max-seq-id")
+def _writes_under_palace_lock(operation: str):
+    """Lock on call, so importing repair-status does not import chromadb via palace."""
+
+    def decorate(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            from .palace import writes_under_palace_lock
+
+            return writes_under_palace_lock(operation)(func)(*args, **kwargs)
+
+        return wrapper
+
+    return decorate
+
+
+@_writes_under_palace_lock("repair --mode max-seq-id")
 def repair_max_seq_id(
     palace_path: str,
     *,
@@ -1657,12 +1671,17 @@ if __name__ == "__main__":
 
     path = os.path.expanduser(args.palace) if args.palace else None
 
-    with exit_75_when_write_locked():
-        if args.command == "status":
-            status(palace_path=path, as_json=args.json, artifact_dir=args.artifact_dir)
-        elif args.command == "scan":
-            scan_palace(palace_path=path, only_wing=args.wing)
-        elif args.command == "prune":
-            prune_corrupt(palace_path=path, confirm=args.confirm)
-        elif args.command == "rebuild":
-            rebuild_index(palace_path=path)
+    if args.command == "status":
+        # Read-only. Do not import the palace lock here: that import pulls chromadb,
+        # and repair-status is the check that has to run when chromadb cannot.
+        status(palace_path=path, as_json=args.json, artifact_dir=args.artifact_dir)
+    else:
+        from .palace import exit_75_when_write_locked
+
+        with exit_75_when_write_locked():
+            if args.command == "scan":
+                scan_palace(palace_path=path, only_wing=args.wing)
+            elif args.command == "prune":
+                prune_corrupt(palace_path=path, confirm=args.confirm)
+            elif args.command == "rebuild":
+                rebuild_index(palace_path=path)

@@ -1012,3 +1012,38 @@ def test_max_seq_id_rollback_on_verification_failure(tmp_path, monkeypatch):
     # A backup file is still present — caller can roll back from it.
     leftover = [fn for fn in os.listdir(palace) if "max-seq-id-backup-" in fn]
     assert leftover
+
+
+def test_repair_status_imports_without_chromadb():
+    """repair-status must load in a runtime that cannot import chromadb."""
+    import subprocess
+    import sys
+    import textwrap
+
+    script = textwrap.dedent(
+        """\
+        import importlib.abc
+        import sys
+
+        class _BlockChromadb(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path, target=None):
+                if fullname == "chromadb" or fullname.startswith("chromadb."):
+                    raise ModuleNotFoundError(fullname)
+                return None
+
+        sys.meta_path.insert(0, _BlockChromadb())
+        from mempalace.repair import status_payload
+
+        payload = status_payload("/no/such/palace")
+        assert payload["palace_found"] is False
+        assert payload["schema"] == "mempalace.repair-status.v1"
+        print("ok")
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr

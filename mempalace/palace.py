@@ -474,6 +474,52 @@ class PalaceNotFound(FileNotFoundError):
     """Raised when a writer that must not create a palace is pointed at a missing one."""
 
 
+def legacy_palace_lock_digest(resolved_path: str) -> str:
+    """Lock name used before file-identity keys.
+
+    Those releases name the palace lock ``sha256(normcase(realpath(path)))[:16]``.
+    A process still running one of them takes only that file. Current writers take
+    it and the file-identity lock, legacy name first, so the two generations cannot
+    both hold the palace.
+    """
+    return hashlib.sha256(os.path.normcase(resolved_path).encode()).hexdigest()[:16]
+
+
+def _acquire_nonblocking_lock(lf, resolved: str) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        try:
+            msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise MineAlreadyRunning(
+                f"another `mempalace mine` is already running against {resolved}"
+            ) from exc
+        return
+    import fcntl
+
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        raise MineAlreadyRunning(
+            f"another `mempalace mine` is already running against {resolved}"
+        ) from exc
+
+
+def _release_lock(lf) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lf, fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
 @contextlib.contextmanager
 def mine_palace_lock(palace_path, *, create: bool = True):
     """Per-palace non-blocking lock around the full `mine` pipeline.
@@ -517,6 +563,12 @@ def mine_palace_lock(palace_path, *, create: bool = True):
     that goes on to write binds exactly that identity (``managed_write_scope`` does); it never
     stats the path again.
 
+    The file-identity name and the pre-identity path name are different files, so a
+    current process and a process still running the previous release would otherwise
+    both hold "the" palace lock. This takes the legacy path lock first and the
+    file-identity lock second, and it does not enter the body until both are held.
+    The order is fixed so two current processes cannot deadlock on the pair.
+
     Its lock-path sentinel persists for the same reason as ``mine_lock``:
     deleting a path while another process may still have the previous file
     identity open can split the cross-process exclusion boundary. Descriptor
@@ -540,48 +592,33 @@ def mine_palace_lock(palace_path, *, create: bool = True):
     identity.require_file_id()  # refuse before any lock file exists
     resolved = identity.path
     palace_key = lock_digest(identity.key)
+    # The legacy name is exactly what an older release computes from this directory.
+    legacy_key = legacy_palace_lock_digest(resolved)
     os.makedirs(lock_dir, exist_ok=True)
-    lock_path = os.path.join(lock_dir, f"mine_palace_{palace_key}.lock")
+    identity_path = os.path.join(lock_dir, f"mine_palace_{palace_key}.lock")
+    legacy_path = os.path.join(lock_dir, f"mine_palace_{legacy_key}.lock")
+    # Legacy first, then the file-identity lock. A hash collision is one file, locked once.
+    lock_paths = [legacy_path]
+    if os.path.normcase(os.path.abspath(identity_path)) != os.path.normcase(
+        os.path.abspath(legacy_path)
+    ):
+        lock_paths.append(identity_path)
 
-    lf = open(lock_path, "w")
-    acquired = False
+    handles = []
+    acquired = []
     try:
-        if os.name == "nt":
-            import msvcrt
-
-            try:
-                msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
-                acquired = True
-            except OSError as exc:
-                raise MineAlreadyRunning(
-                    f"another `mempalace mine` is already running against {resolved}"
-                ) from exc
-        else:
-            import fcntl
-
-            try:
-                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-            except BlockingIOError as exc:
-                raise MineAlreadyRunning(
-                    f"another `mempalace mine` is already running against {resolved}"
-                ) from exc
-        identity.verify(for_write=True)  # hold the lock first, then refuse if the directory moved
+        for path in lock_paths:
+            lf = open(path, "w")
+            handles.append(lf)
+            _acquire_nonblocking_lock(lf, resolved)
+            acquired.append(lf)
+        identity.verify(for_write=True)  # hold the locks first, then refuse if the directory moved
         yield identity
     finally:
-        if acquired:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(lf, fcntl.LOCK_UN)
-            except Exception:
-                pass
-        lf.close()
+        for lf in reversed(acquired):
+            _release_lock(lf)
+        for lf in handles:
+            lf.close()
 
 
 class PalaceWriteLocked(MineAlreadyRunning):

@@ -1870,6 +1870,11 @@ def purge_managed_source_snapshot(
     """Conditionally delete one exact snapshot under durable recovery authority."""
     if not isinstance(recovery_path, Path):
         recovery_path = Path(recovery_path)
+    # Alias rejection needs no write scope and must not be preceded by a purge-state
+    # write. The scope check is next, still before that write: a caller outside the
+    # scope must not be able to reset a plan a real purge already recorded.
+    _validated_source_aliases(source_file, local_path=local_path, source_aliases=source_aliases)
+    _require_managed_write_scope(_palace_path_from_recovery_path(recovery_path))
     # Before even the first validation read can fail, mark the purge started and write an
     # explicit empty plan: a row that vanishes in that validation is then never reinserted.
     started_recovery = _load_rewrite_recovery(
@@ -3395,12 +3400,25 @@ def _publish_purge_hold(
     collections = _read_purge_hold(
         path, receipt_id=capability.receipt_id, source_identity=capability.source_identity
     )
-    collections[capability.collection_name] = {
+    existing = collections.get(capability.collection_name)
+    replaced = None
+    if isinstance(existing, dict):
+        replaced = existing.get("replaced_by_output")
+        if replaced and existing.get("snapshot_digest") not in (None, capability.snapshot_digest):
+            raise ReceiptRecoveryError(
+                "purge hold records rows replaced from a different snapshot; refusing to overwrite"
+            )
+    entry = {
         "snapshot_digest": capability.snapshot_digest,
         "kind": "legacy-skip",
         "reason": "row has no enforceable version pin; recorded, skipped, never deleted",
         "item_ids": sorted(item_ids),
     }
+    # A later publish (a retried purge, or a rollback that still republishes) must not
+    # drop the snapshot of held rows this rewrite already replaced.
+    if replaced:
+        entry["replaced_by_output"] = replaced
+    collections[capability.collection_name] = entry
     try:
         _store_hold_collections(
             path,
@@ -3415,6 +3433,8 @@ def _publish_purge_hold(
     ).get(capability.collection_name)
     if stored is None or stored["item_ids"] != sorted(item_ids):
         raise ReceiptRecoveryError("the purge hold did not read back; nothing was deleted")
+    if replaced and stored.get("replaced_by_output") != replaced:
+        raise ReceiptRecoveryError("the purge hold dropped replaced_by_output; nothing was deleted")
 
 
 def _mark_held_rows_replaced_by_output(
@@ -3683,7 +3703,10 @@ def _purge_validated_rows(
             held.append(expected.item_id)
         else:
             planned.append((expected, where))
-    if held:
+    # Only the forward purge publishes the hold. Rollback and reconcile call this with
+    # forward=False to delete the interrupted attempt; republishing would replace the
+    # collection entry and erase replaced_by_output recorded after the forward purge.
+    if held and forward:
         _publish_purge_hold(capability, held)
     if forward and not (
         _write_purge_entry(

@@ -853,6 +853,7 @@ def cmd_backup_snapshot(args):
     import json
 
     from .backup_snapshot import (
+        SNAPSHOT_RECEIPT_SCHEMA,
         PalaceSnapshotError,
         _print,
         stage_palace_snapshot,
@@ -894,7 +895,7 @@ def cmd_backup_snapshot(args):
             print(
                 json.dumps(
                     {
-                        "schema": "mempalace-backup-snapshot-receipt/v1",
+                        "schema": SNAPSHOT_RECEIPT_SCHEMA,
                         "status": "error",
                         "leaseProven": False,
                         "snapshotConsistencyProven": False,

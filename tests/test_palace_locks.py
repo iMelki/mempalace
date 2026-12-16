@@ -138,6 +138,86 @@ def test_lock_reusable_after_release(tmp_path, monkeypatch):
         pass
 
 
+def _legacy_palace_lock_path(home, palace_path: str) -> str:
+    """Pre-identity lock name: sha256(normcase(realpath(expanduser(path))))[:16]."""
+    resolved = os.path.realpath(os.path.expanduser(palace_path))
+    key = hashlib.sha256(os.path.normcase(resolved).encode()).hexdigest()[:16]
+    return os.path.join(str(home), ".mempalace", "locks", f"mine_palace_{key}.lock")
+
+
+def _lock_fd_exclusive_nb(fd) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_fd(fd) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def test_legacy_path_lock_blocks_the_file_identity_lock(tmp_path, monkeypatch):
+    """A process still running the path-named lock must exclude a current writer."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    palace = str(tmp_path / "palace")
+    os.makedirs(palace)
+    legacy = _legacy_palace_lock_path(tmp_path, palace)
+    os.makedirs(os.path.dirname(legacy), exist_ok=True)
+    held = open(legacy, "w")
+    try:
+        _lock_fd_exclusive_nb(held.fileno())
+        with pytest.raises(MineAlreadyRunning):
+            with mine_palace_lock(palace):
+                pass
+        identity = capture_palace_identity(palace)
+        identity_lock = os.path.join(
+            str(tmp_path),
+            ".mempalace",
+            "locks",
+            "mine_palace_" + lock_digest(identity.key) + ".lock",
+        )
+        probe = open(identity_lock, "a+")
+        try:
+            _lock_fd_exclusive_nb(probe.fileno())
+            _unlock_fd(probe.fileno())
+        finally:
+            probe.close()
+    finally:
+        try:
+            _unlock_fd(held.fileno())
+        except OSError:
+            pass
+        held.close()
+
+
+def test_file_identity_lock_also_holds_the_legacy_path_lock(tmp_path, monkeypatch):
+    """While a current writer holds the palace, an old release cannot take its lock."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    palace = str(tmp_path / "palace")
+    os.makedirs(palace)
+    legacy = _legacy_palace_lock_path(tmp_path, palace)
+    with mine_palace_lock(palace):
+        probe = open(legacy, "a+")
+        try:
+            with pytest.raises(OSError):
+                _lock_fd_exclusive_nb(probe.fileno())
+        finally:
+            probe.close()
+
+
 def test_lock_path_sentinels_persist_after_release(tmp_path, monkeypatch):
     """Never unlink an advisory lock path while a contender could hold it."""
     monkeypatch.setenv("HOME", str(tmp_path))

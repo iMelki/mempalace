@@ -71,7 +71,14 @@ from .snapshot_errors import PalaceSnapshotError
 from .maintenance_identity import maintenance_owner_identity
 from .snapshot_lease_release import rename_owned_marker
 
-SNAPSHOT_RECEIPT_SCHEMA = "mempalace-backup-snapshot-receipt/v1"
+# v1 is what a verifier from before the nightly/weekly split accepts. That verifier
+# treats schema + status + the three proof flags as full proof and never reads
+# integrityCheck, so a receipt whose full integrity check is still "deferred-weekly"
+# must not wear the v1 name. v1 stays accepted here so an already-written receipt
+# can still be checked. New receipts use v2.
+SNAPSHOT_RECEIPT_SCHEMA_V1 = "mempalace-backup-snapshot-receipt/v1"
+SNAPSHOT_RECEIPT_SCHEMA = "mempalace-backup-snapshot-receipt/v2"
+ACCEPTED_SNAPSHOT_RECEIPT_SCHEMAS = frozenset({SNAPSHOT_RECEIPT_SCHEMA_V1, SNAPSHOT_RECEIPT_SCHEMA})
 SNAPSHOT_RECEIPT_FILENAME = "backup-snapshot-receipt.json"
 SNAPSHOT_METHOD = "sqlite-online-backup+catalog-scoped-segment-copy/v1"
 LEASE_KIND = "mempalace-clean-client-lease/v1"
@@ -644,8 +651,14 @@ def canonical_identity_digest(payload: Any) -> str:
 
 
 def _assert_staging_outside_palace(staging_dir: Path, palace_root: Path) -> None:
-    if staging_dir == palace_root or palace_root in staging_dir.parents:
-        raise PalaceSnapshotError("staging directory must not live inside the palace root")
+    if (
+        staging_dir == palace_root
+        or palace_root in staging_dir.parents
+        or staging_dir in palace_root.parents
+    ):
+        raise PalaceSnapshotError(
+            "staging directory must not live inside the palace root or contain it"
+        )
 
 
 def stage_palace_snapshot(
@@ -666,7 +679,9 @@ def stage_palace_snapshot(
     ``verify=True`` (default) is the self-contained nightly behavior: the
     sqlite ``PRAGMA quick_check`` and the full-tree content-identity hash
     both run inline, and the receipt is written with ``status="complete"``
-    and all three proof flags true.
+    and all three proof flags true. Full ``integrity_check`` stays
+    ``deferred-weekly``. The receipt schema is v2, because a v1 verifier
+    treats those flags as full proof and never reads ``integrityCheck``.
 
     ``verify=False`` performs only the clean-client-lease copy -- the sqlite
     online-backup copy, catalog-scoped segment copy, and writer-quiescence
@@ -1125,7 +1140,7 @@ def verify_snapshot_receipt(
     receipt = json.loads(path.read_text(encoding="utf-8"))
     problems: list[str] = []
 
-    if receipt.get("schema") != SNAPSHOT_RECEIPT_SCHEMA:
+    if receipt.get("schema") not in ACCEPTED_SNAPSHOT_RECEIPT_SCHEMAS:
         problems.append(f"unexpected-schema:{receipt.get('schema')}")
     if receipt.get("status") != "complete":
         problems.append(f"snapshot-not-complete:{receipt.get('status')}")
@@ -1210,7 +1225,7 @@ def _print(payload: dict[str, Any], as_json: bool) -> None:
     if as_json:
         print(json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True))
         return
-    if payload.get("schema") == SNAPSHOT_RECEIPT_SCHEMA:
+    if payload.get("schema") in ACCEPTED_SNAPSHOT_RECEIPT_SCHEMAS:
         status = payload.get("status")
         if status == SNAPSHOT_STATUS_AWAITING_VERIFICATION:
             print("MemPalace staged backup snapshot: copied, awaiting verification")

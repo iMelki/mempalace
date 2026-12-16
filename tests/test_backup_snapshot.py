@@ -463,6 +463,154 @@ def test_snapshot_refuses_staging_inside_the_palace(palace):
         stage_palace_snapshot(palace, palace / "staging", use_maintenance_marker=False)
 
 
+def test_snapshot_refuses_staging_that_contains_the_palace(palace):
+    with pytest.raises(PalaceSnapshotError, match="palace root"):
+        stage_palace_snapshot(palace, palace.parent, use_maintenance_marker=False)
+
+
+_LEGACY_RECEIPT_SCHEMA = "mempalace-backup-snapshot-receipt/v1"
+
+
+def _legacy_v1_verifier_accepts(receipt: dict) -> bool:
+    """The pre-weekly verifier: schema v1, complete, three proof flags. It ignores integrityCheck."""
+    if receipt.get("schema") != _LEGACY_RECEIPT_SCHEMA:
+        return False
+    if receipt.get("status") != "complete":
+        return False
+    return all(
+        receipt.get(flag)
+        for flag in ("leaseProven", "snapshotConsistencyProven", "contentIdentityProven")
+    )
+
+
+def test_deferred_weekly_receipt_is_rejected_by_a_v1_verifier(palace, tmp_path):
+    receipt = stage_palace_snapshot(palace, tmp_path / "staging", use_maintenance_marker=False)
+    assert receipt["status"] == "complete"
+    assert receipt["sqliteSnapshot"]["integrityCheck"] == "deferred-weekly"
+    assert receipt["leaseProven"] is True
+    assert receipt["snapshotConsistencyProven"] is True
+    assert receipt["contentIdentityProven"] is True
+    assert _legacy_v1_verifier_accepts(receipt) is False
+
+
+def test_new_verifier_accepts_deferred_weekly_and_reports_missing_weekly(palace, tmp_path):
+    from mempalace.snapshot_verification import receipt_verification_exit_code
+
+    receipt = stage_palace_snapshot(palace, tmp_path / "staging", use_maintenance_marker=False)
+    result = verify_snapshot_receipt(receipt["receiptPath"])
+    assert result["valid"] is True
+    assert result["weeklyVerification"]["status"] == "missing"
+    assert receipt_verification_exit_code(result) == 3
+
+
+def test_historical_v1_deferred_weekly_receipt_stays_verifiable(palace, tmp_path):
+    receipt = stage_palace_snapshot(palace, tmp_path / "staging", use_maintenance_marker=False)
+    payload = json.loads(Path(receipt["receiptPath"]).read_text(encoding="utf-8"))
+    payload["schema"] = _LEGACY_RECEIPT_SCHEMA
+    historical = tmp_path / "historical-v1.json"
+    historical.write_text(json.dumps(payload), encoding="utf-8")
+    result = verify_snapshot_receipt(historical, staged_root=receipt["stagedRoot"])
+    assert result["valid"] is True
+
+
+def test_weekly_selection_accepts_a_v2_deferred_weekly_receipt(tmp_path):
+    from mempalace.backup_snapshot import SNAPSHOT_RECEIPT_FILENAME
+    from mempalace.snapshot_verification import latest_snapshot
+
+    live = tmp_path / "live"
+    live.mkdir()
+    generation = tmp_path / "backup" / "2026-12-16"
+    generation.mkdir(parents=True)
+    receipt = {
+        "schema": "mempalace-backup-snapshot-receipt/v2",
+        "status": "complete",
+        "generatedAt": "2026-12-16T00:00:00+00:00",
+        "palaceRoot": str(live),
+        "stagedRoot": str(generation / "palace"),
+        "sqliteSnapshot": {"integrityCheck": "deferred-weekly"},
+        "leaseProven": True,
+        "snapshotConsistencyProven": True,
+        "contentIdentityProven": True,
+    }
+    (generation / SNAPSHOT_RECEIPT_FILENAME).write_text(json.dumps(receipt), encoding="utf-8")
+    _selected_path, selected = latest_snapshot(tmp_path / "backup")
+    assert selected["schema"] == "mempalace-backup-snapshot-receipt/v2"
+    assert selected["sqliteSnapshot"]["integrityCheck"] == "deferred-weekly"
+
+
+def test_outside_live_rejects_a_backup_that_contains_the_palace(tmp_path):
+    from mempalace.snapshot_verification import outside_live
+
+    live = tmp_path / "palace"
+    live.mkdir()
+    with pytest.raises(PalaceSnapshotError, match="live palace"):
+        outside_live(tmp_path.resolve(), live.resolve())
+
+
+def test_verify_staged_snapshot_rejects_staging_that_contains_the_palace(tmp_path):
+    from mempalace.backup_snapshot import (
+        SNAPSHOT_RECEIPT_FILENAME,
+        STAGING_MANIFEST_FILENAME,
+        STAGING_MANIFEST_SCHEMA,
+    )
+
+    staging = tmp_path / "staging"
+    live = staging / "live-palace"
+    live.mkdir(parents=True)
+    (staging / STAGING_MANIFEST_FILENAME).write_text(
+        json.dumps({"schema": STAGING_MANIFEST_SCHEMA, "palaceRoot": str(live)}),
+        encoding="utf-8",
+    )
+    (staging / SNAPSHOT_RECEIPT_FILENAME).write_text("{}", encoding="utf-8")
+    with pytest.raises(PalaceSnapshotError, match="live palace"):
+        verify_staged_snapshot(staging)
+
+
+def test_verify_rejects_a_staged_root_that_contains_the_live_palace(tmp_path):
+    live = tmp_path / "live"
+    live.mkdir()
+    receipt_path = tmp_path / "backup-snapshot-receipt.json"
+    payload = {
+        "schema": _LEGACY_RECEIPT_SCHEMA,
+        "status": "complete",
+        "leaseProven": True,
+        "snapshotConsistencyProven": True,
+        "contentIdentityProven": True,
+        "palaceRoot": str(live.resolve()),
+        "stagedRoot": str(tmp_path.resolve()),
+        "contentIdentity": {"files": [], "counts": {}},
+        "contentIdentityDigest": "sha256:not-the-point-of-this-test",
+    }
+    receipt_path.write_text(json.dumps(payload), encoding="utf-8")
+    result = verify_snapshot_receipt(receipt_path, verify_hashes=False)
+    assert any("live palace" in problem for problem in result["problems"])
+
+
+def test_weekly_status_rejects_a_null_content_identity(tmp_path):
+    import hashlib
+    from datetime import datetime, timezone
+
+    from mempalace.snapshot_verification import WEEKLY_FILENAME, WEEKLY_SCHEMA, weekly_status
+
+    receipt = tmp_path / "gen" / "backup-snapshot-receipt.json"
+    receipt.parent.mkdir()
+    receipt.write_bytes(b"{}\n")
+    expected = "sha256:" + hashlib.sha256(receipt.read_bytes()).hexdigest()
+    finished = datetime.now(timezone.utc).isoformat()
+    weekly = {
+        "schema": WEEKLY_SCHEMA,
+        "status": "complete",
+        "integrityCheck": "ok",
+        "snapshotReceiptSha256": expected,
+        "databaseSha256": "sha256:" + ("a" * 64),
+        "finishedAt": finished,
+        "generatedAt": finished,
+    }
+    (receipt.parent / WEEKLY_FILENAME).write_text(json.dumps(weekly), encoding="utf-8")
+    status = weekly_status(receipt, {"contentIdentity": None})
+    assert status["status"] == "invalid"
+
+
 def test_snapshot_refuses_a_non_empty_staging_directory(palace, tmp_path):
     staging = tmp_path / "staging"
     staging.mkdir()
