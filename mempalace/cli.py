@@ -1892,6 +1892,12 @@ def main():
         "variants": cmd_variants,
         "exclusions": cmd_exclusions,
     }
+    if args.command == "repair-status":
+        # Read-only. Importing the write-lock helper loads the palace, and the
+        # palace loads chromadb. repair-status has to run when chromadb cannot.
+        dispatch[args.command](args)
+        return
+
     from .palace import exit_75_when_write_locked
 
     with exit_75_when_write_locked():

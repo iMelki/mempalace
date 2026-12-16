@@ -1014,6 +1014,47 @@ def test_max_seq_id_rollback_on_verification_failure(tmp_path, monkeypatch):
     assert leftover
 
 
+def test_mempalace_repair_status_command_does_not_import_chromadb(tmp_path):
+    """The installed `mempalace repair-status` command must run without chromadb.
+
+    Importing the palace write lock pulls ChromaBackend. Dispatch has to reach
+    the read-only status command before that import.
+    """
+    import subprocess
+    import sys
+    import textwrap
+
+    palace = tmp_path / "missing-palace"
+    script = textwrap.dedent(
+        f"""\
+        import importlib.abc
+        import sys
+
+        class _BlockChromadb(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path, target=None):
+                if fullname == "chromadb" or fullname.startswith("chromadb."):
+                    raise ModuleNotFoundError(fullname)
+                return None
+
+        sys.meta_path.insert(0, _BlockChromadb())
+        sys.argv = ["mempalace", "--palace", {str(palace)!r}, "repair-status"]
+        from mempalace.cli import main
+
+        main()
+        print("ok")
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "ok" in completed.stdout
+    assert "No palace found" in completed.stdout
+
+
 def test_repair_status_imports_without_chromadb():
     """repair-status must load in a runtime that cannot import chromadb."""
     import subprocess
