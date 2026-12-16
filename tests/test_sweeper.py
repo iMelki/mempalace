@@ -6,6 +6,27 @@ import os
 import pytest
 
 
+def _tree_snapshot(root):
+    """Every path under ``root`` (relative, posix) mapped to its size and content hash."""
+    import hashlib
+    from pathlib import Path
+
+    snapshot = {}
+    for path in sorted(Path(root).rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if path.is_dir():
+            snapshot[rel] = "dir"
+        else:
+            try:
+                data = path.read_bytes()
+            except PermissionError:
+                # The holder's own lock file is byte-range locked on Windows.
+                snapshot[rel] = (path.stat().st_size, "locked")
+                continue
+            snapshot[rel] = (len(data), hashlib.sha256(data).hexdigest())
+    return snapshot
+
+
 def _rows_by_id(result):
     ids = list(result["ids"])
     documents = result.get("documents") or [None] * len(ids)
@@ -1081,17 +1102,27 @@ class TestSweeperManagedReplacement:
         assert result["per_file"][1]["represented"] == 0
 
     def test_busy_new_palace_has_no_chroma_or_receipt_side_effects(
-        self, mock_claude_jsonl, tmp_path
+        self, mock_claude_jsonl, tmp_path, monkeypatch
     ):
+        """Regression guard: a sweep refused by a busy lock leaves the tree exactly as it was."""
+        # The lock directory lives under the home: put it inside the snapshot.
+        home = tmp_path / "home"
+        home.mkdir()
+        for var in ("HOME", "USERPROFILE"):
+            monkeypatch.setenv(var, str(home))
         from mempalace.palace import MineAlreadyRunning, mine_palace_lock
         from mempalace.sweeper import sweep
 
         palace_path = str(tmp_path / "new-palace")
+        # The holder is the explicit create path: its lock makes the (empty) palace directory.
         with mine_palace_lock(palace_path):
+            before = _tree_snapshot(tmp_path)
+            assert "new-palace" in before
+            assert any(key.startswith("home/.mempalace/locks/") for key in before)
             with pytest.raises(MineAlreadyRunning):
                 sweep(str(mock_claude_jsonl), palace_path)
-
-        assert not (tmp_path / "new-palace").exists()
+            # Same entries and same bytes: no chroma files, receipts, lock or temp leftovers.
+            assert _tree_snapshot(tmp_path) == before
 
     def test_concurrent_palace_lock_refuses_a_second_sweep_without_mutation(
         self, mock_claude_jsonl, tmp_path

@@ -205,8 +205,8 @@ def test_cli_repair_rebuilds_from_the_count_read_after_taking_the_lock(
     @contextlib.contextmanager
     def writer_lands_before_the_lock(palace_path, *, operation):
         drawers.ids.append("d3")  # a writer finished before the lock was granted
-        with real_writer(palace_path, operation=operation):
-            yield
+        with real_writer(palace_path, operation=operation) as locked:
+            yield locked
 
     args = Namespace(palace=str(free_palace), mode="legacy", yes=True)
     with patch.object(palace_module, "exclusive_palace_writer", writer_lands_before_the_lock):

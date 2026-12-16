@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 
 import chromadb
+import pytest
 
 from mempalace.convo_miner import mine_convos
 from mempalace.palace import file_already_mined
@@ -81,7 +82,10 @@ def test_mine_convos_does_not_reprocess_empty_chunk_files(capsys):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def test_mine_convos_rebuilds_stale_drawers_after_schema_bump(capsys, test_embedding_function):
+@pytest.mark.parametrize("orphan_has_version", [True, False])
+def test_mine_convos_rebuilds_stale_drawers_after_schema_bump(
+    capsys, test_embedding_function, orphan_has_version
+):
     """When stored drawers have an older normalize_version, the next mine
     silently purges them and refiles — no manual erase required.
 
@@ -124,20 +128,19 @@ def test_mine_convos_rebuilds_stale_drawers_after_schema_bump(capsys, test_embed
             documents=["STALE NOISE"] * len(first_pass["ids"]),
             metadatas=stale_metas,
         )
-        # Add an extra orphan drawer that should also be purged.
-        col.add(
-            ids=["orphan_drawer"],
-            documents=["OLD ORPHAN"],
-            metadatas=[
-                {
-                    "wing": "test",
-                    "room": "default",
-                    "source_file": resolved,
-                    "chunk_index": 999,
-                    "normalize_version": 1,
-                }
-            ],
-        )
+        # Add an extra orphan drawer that should also be purged. A legacy drawer written by
+        # the miner carries its write timestamp (``filed_at``), which pins its version at the
+        # store; an orphan without one cannot be verified, so it is held (see below).
+        orphan_metadata = {
+            "wing": "test",
+            "room": "default",
+            "source_file": resolved,
+            "chunk_index": 999,
+            "normalize_version": 1,
+        }
+        if orphan_has_version:
+            orphan_metadata["filed_at"] = "2026-01-01T00:00:00"
+        col.add(ids=["orphan_drawer"], documents=["OLD ORPHAN"], metadatas=[orphan_metadata])
         del col, client
 
         # Second mine — version gate should trigger rebuild
@@ -149,14 +152,24 @@ def test_mine_convos_rebuilds_stale_drawers_after_schema_bump(capsys, test_embed
 
         client, col = _open_collection(palace_path, test_embedding_function)
         rebuilt = col.get(where={"source_file": resolved})
-        # Orphan is gone
-        assert "orphan_drawer" not in rebuilt["ids"]
         # No stale content survived
         assert all("STALE NOISE" not in d for d in rebuilt["documents"])
-        assert all("OLD ORPHAN" not in d for d in rebuilt["documents"])
+        if orphan_has_version:
+            # Orphan is gone
+            assert "orphan_drawer" not in rebuilt["ids"]
+            assert all("OLD ORPHAN" not in d for d in rebuilt["documents"])
+        else:
+            # A legacy row with no version information is recorded and left, never deleted
+            # unverified, and it does not block the rebuild of the rest of the source.
+            assert "orphan_drawer" in rebuilt["ids"]
+            current = [
+                m for i, m in zip(rebuilt["ids"], rebuilt["metadatas"]) if i != "orphan_drawer"
+            ]
+            assert current
         # All rebuilt drawers carry the current version
-        for meta in rebuilt["metadatas"]:
-            assert meta.get("normalize_version") == NORMALIZE_VERSION
+        for item_id, meta in zip(rebuilt["ids"], rebuilt["metadatas"]):
+            if item_id != "orphan_drawer":
+                assert meta.get("normalize_version") == NORMALIZE_VERSION
         del col, client
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

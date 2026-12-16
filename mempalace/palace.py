@@ -14,7 +14,12 @@ import sys
 import time
 
 from .backends.chroma import ChromaBackend
-from .palace_identity import PalaceIdentity, capture_palace_identity, lock_digest
+from .palace_identity import (
+    PalaceIdentity,
+    capture_palace_identity,
+    lock_digest,
+    require_file_ids_under,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -465,8 +470,12 @@ class MineAlreadyRunning(RuntimeError):
     """Raised when another `mempalace mine` already holds the per-palace lock."""
 
 
+class PalaceNotFound(FileNotFoundError):
+    """Raised when a writer that must not create a palace is pointed at a missing one."""
+
+
 @contextlib.contextmanager
-def mine_palace_lock(palace_path):
+def mine_palace_lock(palace_path, *, create: bool = True):
     """Per-palace non-blocking lock around the full `mine` pipeline.
 
     The per-file `mine_lock` only protects delete+insert interleave for a
@@ -490,8 +499,10 @@ def mine_palace_lock(palace_path):
 
     A filesystem that reports no inode (``st_ino == 0``) cannot prove which
     directory it is, so a writer is refused there with ``PalaceIdentityError``.
-    A path that does not exist yet is created first: the lock must name a
-    directory.
+    A path that does not exist yet is created first, because the lock must name a
+    directory, but only on this explicit create path (``create=True``, the default,
+    used by the miners). With ``create=False`` a missing palace is refused with
+    :class:`PalaceNotFound` before any directory or lock file exists.
 
     Non-blocking: if another `mine` is already writing to this palace,
     raise MineAlreadyRunning so the caller can exit cleanly instead of
@@ -502,20 +513,34 @@ def mine_palace_lock(palace_path):
     once the lock is held it is verified, and the lock is refused with
     ``PalaceIdentityError`` if the directory is no longer the one that was opened.
 
+    The context manager yields the :class:`PalaceIdentity` it locked and verified. A caller
+    that goes on to write binds exactly that identity (``managed_write_scope`` does); it never
+    stats the path again.
+
     Its lock-path sentinel persists for the same reason as ``mine_lock``:
     deleting a path while another process may still have the previous file
     identity open can split the cross-process exclusion boundary. Descriptor
     close releases the lock; any retention policy is separate from locking.
     """
     lock_dir = os.path.join(os.path.expanduser("~"), ".mempalace", "locks")
-    os.makedirs(lock_dir, exist_ok=True)
+    # The lock directory is created only after the target is captured and validated: a
+    # missing target must be refused before anything exists, and creating the lock directory
+    # first would create a target that is, or lies under, that directory.
     if isinstance(palace_path, PalaceIdentity):
         identity = palace_path
     else:
-        identity = capture_palace_identity(palace_path, create=True)
+        try:
+            identity = capture_palace_identity(palace_path)
+        except FileNotFoundError as exc:
+            if not create:
+                raise PalaceNotFound(f"no palace found at {palace_path}") from exc
+            # Not there yet: it is created below, but only on a filesystem that can name it.
+            require_file_ids_under(palace_path)
+            identity = capture_palace_identity(palace_path, create=True)
     identity.require_file_id()  # refuse before any lock file exists
     resolved = identity.path
     palace_key = lock_digest(identity.key)
+    os.makedirs(lock_dir, exist_ok=True)
     lock_path = os.path.join(lock_dir, f"mine_palace_{palace_key}.lock")
 
     lf = open(lock_path, "w")
@@ -542,7 +567,7 @@ def mine_palace_lock(palace_path):
                     f"another `mempalace mine` is already running against {resolved}"
                 ) from exc
         identity.verify(for_write=True)  # hold the lock first, then refuse if the directory moved
-        yield
+        yield identity
     finally:
         if acquired:
             try:
@@ -564,7 +589,7 @@ class PalaceWriteLocked(MineAlreadyRunning):
 
 
 @contextlib.contextmanager
-def exclusive_palace_writer(palace_path, *, operation: str):
+def exclusive_palace_writer(palace_path, *, operation: str, create: bool = False):
     """Hold the managed palace write scope for an offline writer, or refuse.
 
     Offline tools (repair, dedup, compress) mutate the same Chroma database the miner
@@ -575,19 +600,30 @@ def exclusive_palace_writer(palace_path, *, operation: str):
     ``palace_path`` may be the :class:`PalaceIdentity` a collection was opened on; it is
     verified, not re-resolved, and a directory that moved is refused with
     ``PalaceIdentityError``.
+
+    The body receives the :class:`PalaceIdentity` the lock was taken on. A body that opens
+    the palace passes that identity on (``ChromaBackend.get_collection`` takes it) instead
+    of deriving a new one from the path, so a directory replaced after the lock is refused.
+
+    An offline writer works on an existing palace: a missing one is refused with
+    :class:`PalaceNotFound` and nothing is created. Only ``create=True`` (an explicit first
+    write into a new palace) lets the lock create the directory.
     """
     from .write_receipts import managed_write_scope
 
+    def lock_factory(target):
+        return mine_palace_lock(target, create=create)
+
     stack = contextlib.ExitStack()
     try:
-        stack.enter_context(managed_write_scope(palace_path, lock_factory=mine_palace_lock))
+        scope = stack.enter_context(managed_write_scope(palace_path, lock_factory=lock_factory))
     except MineAlreadyRunning as exc:
         raise PalaceWriteLocked(
             f"{operation} refused: another writer holds the palace write lock for "
             f"{getattr(palace_path, 'path', palace_path)}. Wait for it to finish and run {operation} again."
         ) from exc
     with stack:
-        yield
+        yield scope.identity
 
 
 #: Exit status for a command refused because another writer holds the palace lock
@@ -597,9 +633,15 @@ WRITE_LOCKED_EXIT_CODE = 75
 
 @contextlib.contextmanager
 def exit_75_when_write_locked():
-    """Turn a :class:`PalaceWriteLocked` refusal into a one-line stderr message and exit 75."""
+    """Turn a :class:`PalaceWriteLocked` refusal into a one-line stderr message and exit 75.
+
+    A :class:`PalaceNotFound` refusal (no palace to write to) exits 1 with a one-line message.
+    """
     try:
         yield
+    except PalaceNotFound as exc:
+        print(f"  {exc}", file=sys.stderr)
+        sys.exit(1)
     except PalaceWriteLocked as exc:
         print(f"  {exc}", file=sys.stderr)
         sys.exit(WRITE_LOCKED_EXIT_CODE)

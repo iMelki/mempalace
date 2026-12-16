@@ -997,9 +997,16 @@ def test_cmd_repair_aborts_without_confirmation(mock_config_cls, tmp_path, capsy
 # ── cmd_compress ───────────────────────────────────────────────────────
 
 
+def _compress_palace(tmp_path):
+    """An existing, empty palace directory: compress refuses a missing one before it locks."""
+    palace_dir = tmp_path / "palace"
+    palace_dir.mkdir()
+    return str(palace_dir)
+
+
 @patch("mempalace.cli.MempalaceConfig")
-def test_cmd_compress_no_palace(mock_config_cls, capsys):
-    mock_config_cls.return_value.palace_path = "/fake/palace"
+def test_cmd_compress_no_palace(mock_config_cls, tmp_path, capsys):
+    mock_config_cls.return_value.palace_path = _compress_palace(tmp_path)
     args = argparse.Namespace(palace=None, wing=None, dry_run=False, config=None)
     mock_backend = MagicMock()
     mock_backend.get_collection.side_effect = Exception("no palace")
@@ -1011,8 +1018,8 @@ def test_cmd_compress_no_palace(mock_config_cls, capsys):
 
 
 @patch("mempalace.cli.MempalaceConfig")
-def test_cmd_compress_no_drawers(mock_config_cls, capsys):
-    mock_config_cls.return_value.palace_path = "/fake/palace"
+def test_cmd_compress_no_drawers(mock_config_cls, tmp_path, capsys):
+    mock_config_cls.return_value.palace_path = _compress_palace(tmp_path)
     args = argparse.Namespace(palace=None, wing="mywing", dry_run=False, config=None)
     mock_col = MagicMock()
     mock_col.get.return_value = {"documents": [], "metadatas": [], "ids": []}
@@ -1033,8 +1040,8 @@ def _make_mock_dialect_module(dialect_instance):
 
 
 @patch("mempalace.cli.MempalaceConfig")
-def test_cmd_compress_dry_run(mock_config_cls, capsys):
-    mock_config_cls.return_value.palace_path = "/fake/palace"
+def test_cmd_compress_dry_run(mock_config_cls, tmp_path, capsys):
+    mock_config_cls.return_value.palace_path = _compress_palace(tmp_path)
     args = argparse.Namespace(palace=None, wing=None, dry_run=True, config=None)
     mock_col = MagicMock()
     mock_col.get.side_effect = [
@@ -1072,7 +1079,7 @@ def test_cmd_compress_dry_run(mock_config_cls, capsys):
 
 @patch("mempalace.cli.MempalaceConfig")
 def test_cmd_compress_with_config(mock_config_cls, tmp_path, capsys):
-    mock_config_cls.return_value.palace_path = "/fake/palace"
+    mock_config_cls.return_value.palace_path = _compress_palace(tmp_path)
     config_file = tmp_path / "entities.json"
     config_file.write_text('{"people": [], "projects": []}')
     args = argparse.Namespace(palace=None, wing=None, dry_run=True, config=str(config_file))
@@ -1093,9 +1100,9 @@ def test_cmd_compress_with_config(mock_config_cls, tmp_path, capsys):
 
 
 @patch("mempalace.cli.MempalaceConfig")
-def test_cmd_compress_stores_results(mock_config_cls, capsys):
+def test_cmd_compress_stores_results(mock_config_cls, tmp_path, capsys):
     """Non-dry-run compress stores to mempalace_closets collection (#1244)."""
-    mock_config_cls.return_value.palace_path = "/fake/palace"
+    mock_config_cls.return_value.palace_path = _compress_palace(tmp_path)
     args = argparse.Namespace(palace=None, wing=None, dry_run=False, config=None)
     mock_col = MagicMock()
     mock_col.get.side_effect = [
@@ -1139,6 +1146,25 @@ def test_cmd_compress_stores_results(mock_config_cls, capsys):
         f"compress should write to mempalace_closets, got {call_args[1]!r}"
     )
     assert "mempalace_closets" in out
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_compress_missing_palace_creates_nothing(mock_config_cls, tmp_path, capsys):
+    """A palace path that does not exist is refused before any lock or directory exists."""
+    missing = tmp_path / "nowhere" / "palace"
+    mock_config_cls.return_value.palace_path = str(missing)
+    for dry_run in (True, False):
+        args = argparse.Namespace(palace=None, wing=None, dry_run=dry_run, config=None)
+        with (
+            patch("mempalace.backends.chroma.ChromaBackend") as backend_cls,
+            pytest.raises(SystemExit) as exc,
+        ):
+            cmd_compress(args)
+        assert exc.value.code == 1
+        backend_cls.assert_not_called()
+    assert "No palace found" in capsys.readouterr().out
+    assert not missing.exists()
+    assert not missing.parent.exists()
 
 
 def test_cmd_compress_output_readable_via_get_closets_collection(tmp_path, capsys):

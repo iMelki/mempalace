@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased — Palace identity v2 (lock key format changed: rollout note)
+
+- `mine_palace_lock` yields the `PalaceIdentity` it locked; `managed_write_scope` and
+  the offline writers (repair, compress) bind and open exactly that identity.
+- ChromaDB's path-keyed system is checked against the directory identity it was opened
+  for; a foreign or replaced system is refused or evicted and verified before a client
+  is built.
+- A directory with no inode (some FAT mounts) is refused for client lookup, reopen and
+  writes instead of being keyed on its path text.
+- **Rollout:** the palace lock sentinel is now named from the directory's file identity
+  `(st_dev, st_ino)`, not from path text. An old-format writer and a new-format writer do
+  NOT contend on the same sentinel. Do not run old and new writers at the same time
+  during rollout: stop every old writer (miner, MCP server, hooks, offline tools) first.
+- A raw `chromadb.PersistentClient` opened outside the backend is a foreign system:
+  opening the same directory through `ChromaBackend` is refused while it is open. Use
+  `ChromaBackend.make_client` or close the raw client first.
+
 ## 2026-10-13 — Count fact-checker edit distance instead of wall-clock time
 
 - Replace the 0.2-second bound on zero-mention entity confusion with a call count.
@@ -112,6 +129,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   replacement observed at release. Focused tests passed 29/29. This is a
   source mitigation, not current-marker recovery, installed adoption, or a
   completed exact-object release proof.
+
+- **Managed purge Prefer HOLD: ids + metadata `where`, not document regex
+  (memsys#677).** `_delete_filter_for_validated_row` never attaches
+  `where_document` `$regex` on the remine/managed-write delete hot path.
+  Everyday deletes stay Arm-B shaped (`collection.delete(ids=..., where=...)`),
+  pinned by ownership plus content-hash or `chunk_index`/`filed_at` metadata.
+  Rows the store cannot pin (no version metadata, or a stale content hash) are
+  held and skipped rather than deleted. Bench on
+  `bench/issue-57-three-arm-delete` showed regex arms ~2.6–3× slower than
+  ids/ids+where at N=10k. No new rare/opt-in regex API (none existed). Empty
+  rows without a matching stamped hash still fail closed.
 
 - Normalize the upstream workflow line endings to the existing LF attributes, eliminating persistent clean-checkout drift without changing workflow behavior (#48).
 
