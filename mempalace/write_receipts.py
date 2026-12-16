@@ -1870,6 +1870,9 @@ def purge_managed_source_snapshot(
     """Conditionally delete one exact snapshot under durable recovery authority."""
     if not isinstance(recovery_path, Path):
         recovery_path = Path(recovery_path)
+    # A generator is spent by the first read. Keep one tuple for the alias check
+    # and for every later selector query.
+    source_aliases = tuple(source_aliases)
     # Alias rejection needs no write scope and must not be preceded by a purge-state
     # write. The scope check is next, still before that write: a caller outside the
     # scope must not be able to reset a plan a real purge already recorded.

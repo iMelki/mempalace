@@ -1101,6 +1101,87 @@ def test_reconcile_computes_every_collections_restore_set_before_mutating_any(tm
     assert not {"row-0", "row-1", "row-2"} & set(collection.rows)  # drawers not restored
 
 
+def test_purge_reuses_a_one_shot_source_alias_iterator(tmp_path):
+    """A generator of aliases is read once and reused for every selector check."""
+    source = tmp_path / "source.txt"
+    source.write_text("hello source", encoding="utf-8")
+    link = tmp_path / "alias-source.txt"
+    link.symlink_to(source.name)
+    canonical = write_receipts_module.canonical_source_locator(str(source), local_path=True)
+    alias = str(link)
+    bare = write_receipts_module._validated_source_aliases(
+        canonical, local_path=True, source_aliases=()
+    )
+    widened = write_receipts_module._validated_source_aliases(
+        canonical, local_path=True, source_aliases=(alias,)
+    )
+    assert tuple(widened) != tuple(bare)
+
+    _, store, run = _store_and_run(tmp_path)
+    source_hash = sha256_bytes(source.read_bytes())
+    session = store.begin_source(
+        run=run,
+        source_locator=canonical,
+        source_content_hash=source_hash,
+        source_version_hash=source_hash,
+        source_size_bytes=source.stat().st_size,
+        adapter_name="alias-fixture",
+        adapter_version="1",
+        local_path=True,
+    )
+    collection = _MemoryCollection()
+    document = "durable baseline row"
+    metadata = stamp_output_metadata({"source_file": canonical}, session, document)
+    collection.upsert(documents=[document], ids=["baseline-row"], metadatas=[metadata])
+    session.record_output("baseline-row", document)
+    session.set_expected(drawers=1)
+    baseline = session.complete()
+    snapshot = snapshot_managed_source_rows(
+        collection,
+        source_file=canonical,
+        source_identity=baseline["source"]["identity"],
+        local_path=True,
+        source_aliases=(alias,),
+    )
+    rewrite = store.create_run(caller="test-runner", mode="test", config={"fixture": 2})
+    replacement_hash = sha256_bytes(b"replacement source")
+    rewrite_session = store.begin_source(
+        run=rewrite,
+        source_locator=canonical,
+        source_content_hash=replacement_hash,
+        source_version_hash=replacement_hash,
+        source_size_bytes=18,
+        adapter_name="alias-fixture",
+        adapter_version="1",
+        local_path=True,
+    )
+    rewrite_session.supersede(baseline, reason="test-rewrite")
+    recovery_path = store.prepare_rewrite_recovery(
+        session=rewrite_session,
+        snapshots={"drawers": snapshot},
+        source_file=canonical,
+        local_path=True,
+        source_aliases=(alias,),
+        previous_receipt=baseline,
+    )
+
+    def aliases():
+        yield alias
+
+    with _managed_write_scope(store):
+        deleted = purge_managed_source_snapshot(
+            collection,
+            snapshot,
+            recovery_path=recovery_path,
+            collection_name="drawers",
+            source_file=canonical,
+            source_identity=baseline["source"]["identity"],
+            local_path=True,
+            source_aliases=aliases(),
+        )
+    assert deleted == ["baseline-row"]
+
+
 def test_a_purge_rejected_for_scope_does_not_reset_a_recorded_plan(tmp_path):
     store, collection, source_locator, baseline, snapshot, recovery_path = _legacy_source(
         tmp_path, "legacy"

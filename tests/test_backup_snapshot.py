@@ -513,6 +513,49 @@ def test_historical_v1_deferred_weekly_receipt_stays_verifiable(palace, tmp_path
     assert result["valid"] is True
 
 
+@pytest.mark.parametrize("schema", ([], {}))
+def test_verify_treats_a_non_string_schema_as_unexpected(tmp_path, schema):
+    live = tmp_path / "live"
+    staged = tmp_path / "staged"
+    live.mkdir()
+    staged.mkdir()
+    receipt_path = tmp_path / "out" / "backup-snapshot-receipt.json"
+    receipt_path.parent.mkdir()
+    payload = {
+        "schema": schema,
+        "status": "complete",
+        "leaseProven": True,
+        "snapshotConsistencyProven": True,
+        "contentIdentityProven": True,
+        "palaceRoot": str(live.resolve()),
+        "stagedRoot": str(staged.resolve()),
+        "contentIdentity": {"files": [], "counts": {}},
+        "contentIdentityDigest": "sha256:not-checked-here",
+    }
+    receipt_path.write_text(json.dumps(payload), encoding="utf-8")
+    result = verify_snapshot_receipt(receipt_path, verify_hashes=False)
+    assert any(problem.startswith("unexpected-schema:") for problem in result["problems"])
+
+
+@pytest.mark.parametrize("schema", ([], {}))
+def test_read_generation_rejects_a_non_string_schema(tmp_path, schema):
+    from mempalace.snapshot_verification import read_generation
+
+    generation = tmp_path / "gen"
+    generation.mkdir()
+    receipt = {
+        "schema": schema,
+        "status": "complete",
+        "generatedAt": "2026-12-16T00:00:00+00:00",
+        "palaceRoot": str(tmp_path / "live"),
+        "stagedRoot": str(generation / "palace"),
+    }
+    path = generation / "backup-snapshot-receipt.json"
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    with pytest.raises(PalaceSnapshotError, match="unexpected snapshot receipt schema"):
+        read_generation(path, tmp_path)
+
+
 def test_weekly_selection_accepts_a_v2_deferred_weekly_receipt(tmp_path):
     from mempalace.backup_snapshot import SNAPSHOT_RECEIPT_FILENAME
     from mempalace.snapshot_verification import latest_snapshot

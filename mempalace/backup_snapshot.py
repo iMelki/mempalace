@@ -79,6 +79,18 @@ from .snapshot_lease_release import rename_owned_marker
 SNAPSHOT_RECEIPT_SCHEMA_V1 = "mempalace-backup-snapshot-receipt/v1"
 SNAPSHOT_RECEIPT_SCHEMA = "mempalace-backup-snapshot-receipt/v2"
 ACCEPTED_SNAPSHOT_RECEIPT_SCHEMAS = frozenset({SNAPSHOT_RECEIPT_SCHEMA_V1, SNAPSHOT_RECEIPT_SCHEMA})
+
+
+def accepted_snapshot_receipt_schema(schema: Any) -> bool:
+    """True only for a v1 or v2 schema string.
+
+    A list or object is not a schema name. Membership against the accepted set
+    hashes the value, and hashing those types raises TypeError, so a non-string
+    is rejected here instead of escaping as a traceback.
+    """
+    return isinstance(schema, str) and schema in ACCEPTED_SNAPSHOT_RECEIPT_SCHEMAS
+
+
 SNAPSHOT_RECEIPT_FILENAME = "backup-snapshot-receipt.json"
 SNAPSHOT_METHOD = "sqlite-online-backup+catalog-scoped-segment-copy/v1"
 LEASE_KIND = "mempalace-clean-client-lease/v1"
@@ -1140,8 +1152,9 @@ def verify_snapshot_receipt(
     receipt = json.loads(path.read_text(encoding="utf-8"))
     problems: list[str] = []
 
-    if receipt.get("schema") not in ACCEPTED_SNAPSHOT_RECEIPT_SCHEMAS:
-        problems.append(f"unexpected-schema:{receipt.get('schema')}")
+    schema = receipt.get("schema")
+    if not accepted_snapshot_receipt_schema(schema):
+        problems.append(f"unexpected-schema:{schema}")
     if receipt.get("status") != "complete":
         problems.append(f"snapshot-not-complete:{receipt.get('status')}")
     for flag in ("leaseProven", "snapshotConsistencyProven", "contentIdentityProven"):
@@ -1225,7 +1238,7 @@ def _print(payload: dict[str, Any], as_json: bool) -> None:
     if as_json:
         print(json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True))
         return
-    if payload.get("schema") in ACCEPTED_SNAPSHOT_RECEIPT_SCHEMAS:
+    if accepted_snapshot_receipt_schema(payload.get("schema")):
         status = payload.get("status")
         if status == SNAPSHOT_STATUS_AWAITING_VERIFICATION:
             print("MemPalace staged backup snapshot: copied, awaiting verification")

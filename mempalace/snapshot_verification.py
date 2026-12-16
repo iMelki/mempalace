@@ -138,7 +138,7 @@ def outside_live(root, live, *, allow_ancestor: bool = False):
 
 
 def read_generation(path, root):
-    from .backup_snapshot import ACCEPTED_SNAPSHOT_RECEIPT_SCHEMAS
+    from .backup_snapshot import accepted_snapshot_receipt_schema
 
     no_links(path, root)
     if not path.parent.is_dir() or not path.is_file():
@@ -146,7 +146,7 @@ def read_generation(path, root):
     receipt = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(receipt, dict):
         raise PalaceSnapshotError("snapshot receipt is not an object")
-    if receipt.get("schema") not in ACCEPTED_SNAPSHOT_RECEIPT_SCHEMAS:
+    if not accepted_snapshot_receipt_schema(receipt.get("schema")):
         raise PalaceSnapshotError("unexpected snapshot receipt schema")
     if receipt.get("status") != "complete":
         return None
