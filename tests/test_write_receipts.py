@@ -2021,6 +2021,31 @@ def test_matching_stamped_hash_is_part_of_the_ownership_filter(tmp_path):
     assert {META_OUTPUT_CONTENT_HASH: sha256_bytes(document.encode("utf-8"))} in where["$and"]
 
 
+@pytest.mark.parametrize("hash_state", ["missing", "stale"])
+def test_legacy_or_stale_hash_is_held_without_document_regex(tmp_path, hash_state):
+    """Prefer HOLD (#677): a missing/stale hash never falls back to a document regex.
+
+    Adapted from main's ids+where test: on dev such a row (no content hash and no
+    chunk_index+filed_at pin, or a hash that is not its document's) cannot be pinned at
+    the storage boundary, so no filter is built and the row is held instead of deleted.
+    """
+    _, _, collection, _, _, _ = _seed_receipted_recovery_source(tmp_path)
+    document, metadata = collection.rows["baseline-row"]
+    metadata = dict(metadata)
+    metadata.pop("chunk_index", None)
+    metadata.pop("filed_at", None)
+    if hash_state == "missing":
+        metadata.pop(META_OUTPUT_CONTENT_HASH)
+    else:
+        metadata[META_OUTPUT_CONTENT_HASH] = sha256_bytes(b"different document")
+    row = write_receipts_module._validated_collection_row(
+        "baseline-row",
+        (document, metadata, None),
+    )
+
+    assert write_receipts_module._delete_filter_for_validated_row(row) is None
+
+
 def test_stale_hash_on_empty_row_fails_closed(tmp_path):
     _, _, collection, _, _, _ = _seed_receipted_recovery_source(tmp_path)
     _, metadata = collection.rows["baseline-row"]
@@ -2396,10 +2421,45 @@ def test_wrapper_delete_is_used_with_ids_and_ownership_filter_only(tmp_path):
     assert rewrite.receipt_id
 
 
+def test_exact_delete_uses_capable_raw_collection_behind_legacy_wrapper(tmp_path):
+    """Prefer HOLD (#677): unwrap to raw when wrapper cannot take metadata where."""
+
+    class LegacyDeleteWrapper:
+        def __init__(self, raw):
+            self._collection = raw
+
+        def get(self, **kwargs):
+            return self._collection.get(**kwargs)
+
+        def delete(self, *, ids=None):
+            # ids-only surface is unsafe for ownership-bound purge; must unwrap.
+            raise AssertionError(f"unsafe wrapper delete reached (ids-only): {ids!r}")
+
+    _, store, raw, source_locator, baseline, snapshot = _seed_receipted_recovery_source(tmp_path)
+    rewrite, recovery_path = _begin_recovery_rewrite(store, source_locator, baseline, snapshot)
+    wrapper = LegacyDeleteWrapper(raw)
+
+    with _managed_write_scope(store):
+        deleted = purge_managed_source_snapshot(
+            wrapper,
+            snapshot,
+            recovery_path=recovery_path,
+            collection_name="drawers",
+            source_file=source_locator,
+            source_identity=baseline["source"]["identity"],
+            local_path=False,
+        )
+
+    assert deleted == ["baseline-row"]
+    assert raw.rows == {}
+    assert recovery_path.exists()
+    assert rewrite.receipt_id
+
+
 def test_delete_fails_closed_when_the_collection_cannot_take_an_ownership_filter(tmp_path):
     class IdsOnlyWrapper:
         def __init__(self, raw):
-            self.raw = raw
+            self.raw = raw  # deliberately not `_collection` — no unwrap path
 
         def get(self, **kwargs):
             return self.raw.get(**kwargs)
