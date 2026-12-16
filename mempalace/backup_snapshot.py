@@ -21,7 +21,7 @@ the order the ``agent-settings`` backup gate demands them:
 
 2. **Staged consistent snapshot** - :func:`stage_palace_snapshot` copies
    ``chroma.sqlite3`` with the SQLite *online backup API* rather than a byte
-   copy, then ``PRAGMA integrity_check`` s the result, then copies only the
+   copy, then ``PRAGMA quick_check`` s the result, then copies only the
    segment directories the *snapshot's own* catalog references.
 
 3. **Content-identity proof** - every staged file is hashed, and the
@@ -58,6 +58,7 @@ import sqlite3
 import sys
 import time
 import uuid
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 
 # datetime.UTC is a 3.11+ alias; CI runs 3.9, where only timezone.utc exists.
@@ -66,6 +67,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .palace import MineAlreadyRunning, mine_palace_lock
+from .snapshot_errors import PalaceSnapshotError
+from .maintenance_identity import maintenance_owner_identity
+from .snapshot_lease_release import rename_owned_marker
 
 SNAPSHOT_RECEIPT_SCHEMA = "mempalace-backup-snapshot-receipt/v1"
 SNAPSHOT_RECEIPT_FILENAME = "backup-snapshot-receipt.json"
@@ -73,11 +77,9 @@ SNAPSHOT_METHOD = "sqlite-online-backup+catalog-scoped-segment-copy/v1"
 LEASE_KIND = "mempalace-clean-client-lease/v1"
 
 #: Interim status written by ``stage_palace_snapshot(..., verify=False)``. A
-#: growing palace makes ``PRAGMA integrity_check`` plus full-tree hashing take
-#: non-linearly longer (memsys#423: 26 minutes on a 25 GiB database), which can
-#: blow a bounded copy-timeout budget even though the copy itself finished
-#: cleanly. This status lets the copy phase finish and hand off the slow
-#: proof work to a separately scheduled, separately timed verification pass
+#: growing palace can make quick checking plus full-tree hashing exceed the
+#: copy-timeout budget even though copying finished cleanly. This status lets
+#: the copy phase hand off nightly proof to a separately timed verification pass
 #: (:func:`verify_staged_snapshot`) without ever claiming a proof that was
 #: never actually run.
 SNAPSHOT_STATUS_AWAITING_VERIFICATION = "staged-awaiting-verification"
@@ -110,9 +112,13 @@ KNOWN_METADATA_CHILDREN = (
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _HASH_BLOCK = 8 * 1024 * 1024
 
-
-class PalaceSnapshotError(RuntimeError):
-    """A snapshot precondition, lease, or proof failed.  Always fail closed."""
+#: Worker threads for the file copies made under the lease. Each small file costs
+#: a cold read and a create, so overlapping them hides most of that wait while the
+#: tree walk, the reparse-point refusal and the manifest order stay sequential.
+#: Set the variable to ``1`` to get the one-file-at-a-time loop back.
+COPY_WORKERS_ENV = "MEMPALACE_SNAPSHOT_COPY_WORKERS"
+DEFAULT_COPY_WORKERS = 8
+MAX_COPY_WORKERS = 32
 
 
 def _utc_now() -> str:
@@ -174,12 +180,17 @@ def _marker_matches_identity(
     )
 
 
-def _unlink_owned_marker(
+def _retain_owned_marker(
     path: Path, identity: os.stat_result, *, content_immutable: bool = True
 ) -> None:
-    if not _marker_matches_identity(path, identity, content_immutable=content_immutable):
-        raise PalaceSnapshotError("maintenance marker ownership changed; foreign marker preserved")
-    path.unlink()
+    kind = "retained-prepared" if path.name.startswith(".maintenance.prepared-") else "released"
+    destination = path.with_name(f".maintenance.{kind}-{uuid.uuid4().hex}")
+    try:
+        rename_owned_marker(path, identity, destination, content_immutable=content_immutable)
+    except OSError as exc:
+        if "ownership changed" in str(exc):
+            raise PalaceSnapshotError(str(exc)) from exc
+        raise
 
 
 def _open_prepared_marker(path: Path):
@@ -226,7 +237,9 @@ def _open_prepared_marker(path: Path):
         raise
 
 
-def _create_maintenance_marker(marker: Path) -> os.stat_result:
+def _create_maintenance_marker(
+    marker: Path, ownership: dict[str, os.stat_result] | None = None
+) -> os.stat_result:
     """Publish only a complete marker through a no-replace, same-volume link.
 
     A pre-link write, flush, or fstat failure leaves no active pause marker.
@@ -234,17 +247,24 @@ def _create_maintenance_marker(marker: Path) -> os.stat_result:
     ``os.link`` is intentionally fail-closed on filesystems without hard links.
     """
 
+    identity = maintenance_owner_identity()
+    text = f"mempalace backup-snapshot lease {_utc_now()} pid={os.getpid()}\n"
+    text += "".join(f"{key}={value}\n" for key, value in identity.items())
     prepared = marker.with_name(f".maintenance.prepared-{uuid.uuid4().hex}")
     prepared_identity: os.stat_result | None = None
     try:
         # Recovery's Get-MemSysRecoveryExpectedText requires literal CRLF.
         with _open_prepared_marker(prepared) as stream:
             prepared_identity = os.fstat(stream.fileno())
-            stream.write(f"mempalace backup-snapshot lease {_utc_now()} pid={os.getpid()}\n")
+            stream.write(text)
             stream.flush()
             prepared_identity = os.fstat(stream.fileno())
+            # Publish ownership before the active link and caller return. A
+            # catchable interrupt at the return event must not lose custody.
+            if ownership is not None:
+                ownership["identity"] = prepared_identity
             os.link(prepared, marker)
-        _unlink_owned_marker(prepared, prepared_identity)
+        _retain_owned_marker(prepared, prepared_identity)
         return prepared_identity
     except BaseException:
         # A native link may have succeeded even if a wrapper raises afterward.
@@ -252,13 +272,18 @@ def _create_maintenance_marker(marker: Path) -> os.stat_result:
         if prepared_identity is not None:
             try:
                 if _marker_matches_identity(marker, prepared_identity):
-                    _unlink_owned_marker(marker, prepared_identity)
-            except OSError:
+                    _retain_owned_marker(marker, prepared_identity)
+                if ownership is not None:
+                    ownership.clear()  # Released, or active name belongs to another object.
+            except FileNotFoundError:
+                if ownership is not None:
+                    ownership.clear()  # No active object remains from this acquisition.
+            except (OSError, PalaceSnapshotError):
                 pass  # A remaining complete marker needs attended exact recovery.
         if prepared_identity is not None:
             try:
-                _unlink_owned_marker(prepared, prepared_identity, content_immutable=False)
-            except OSError:
+                _retain_owned_marker(prepared, prepared_identity, content_immutable=False)
+            except (OSError, PalaceSnapshotError):
                 pass  # Never unlink a foreign replacement at the prepared path.
         raise
 
@@ -290,21 +315,21 @@ def clean_client_lease(
 
     marker_created = False
     marker_identity: os.stat_result | None = None
-    if marker is not None:
-        try:
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker_identity = _create_maintenance_marker(marker)
-            marker_created = True
-        except FileExistsError as exc:
-            raise PalaceSnapshotError(
-                "clean-client lease unavailable: maintenance marker already exists"
-            ) from exc
-        except OSError as exc:
-            raise PalaceSnapshotError(
-                "clean-client lease unavailable: maintenance marker cannot be raised"
-            ) from exc
-
+    ownership: dict[str, os.stat_result] = {}
     try:
+        if marker is not None:
+            try:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker_identity = _create_maintenance_marker(marker, ownership=ownership)
+                marker_created = True
+            except FileExistsError as exc:
+                raise PalaceSnapshotError(
+                    "clean-client lease unavailable: maintenance marker already exists"
+                ) from exc
+            except OSError as exc:
+                raise PalaceSnapshotError(
+                    "clean-client lease unavailable: maintenance marker cannot be raised"
+                ) from exc
         with mine_palace_lock(str(resolved)):
             yield {
                 "kind": LEASE_KIND,
@@ -320,12 +345,17 @@ def clean_client_lease(
             f"(mine or MCP managed write) holds the palace lock for {resolved}"
         ) from exc
     finally:
-        if marker_created and marker is not None:
+        owned_identity = marker_identity or ownership.get("identity")
+        if owned_identity is not None and marker is not None:
             try:
-                assert marker_identity is not None
-                _unlink_owned_marker(marker, marker_identity)
+                _retain_owned_marker(marker, owned_identity)
             except FileNotFoundError as exc:
-                raise PalaceSnapshotError("maintenance marker disappeared before release") from exc
+                # Interrupted acquisition may already have released in its own
+                # exception handler. A completed acquisition still requires it.
+                if marker_identity is not None:
+                    raise PalaceSnapshotError(
+                        "maintenance marker disappeared before release"
+                    ) from exc
             except OSError as exc:
                 raise PalaceSnapshotError("maintenance marker release failed") from exc
 
@@ -404,27 +434,39 @@ def _snapshot_sqlite(source: Path, destination: Path, *, progress: bool = False)
             reader.close()
     except sqlite3.Error as exc:
         raise PalaceSnapshotError(f"palace SQLite online backup failed: {exc}") from exc
+    structure = _validate_sqlite_structure(source, destination)
     return {
         "method": "sqlite-online-backup",
         "pagesCopied": pages_done["copied"],
         "pageTotal": pages_done["total"],
         "durationSeconds": round(time.monotonic() - started, 3),
+        "structure": structure,
     }
 
 
-def _sqlite_integrity_check(snapshot: Path) -> str:
+def _validate_sqlite_structure(source: Path, destination: Path) -> dict[str, Any]:
+    from .snapshot_verification import sqlite_structure
+
     try:
-        connection = sqlite3.connect(f"file:{snapshot.as_posix()}?mode=ro", uri=True, timeout=5)
-        try:
-            result = connection.execute("PRAGMA integrity_check").fetchone()
-        finally:
-            connection.close()
+        expected = sqlite_structure(source.resolve())
+        actual = sqlite_structure(destination.resolve())
     except sqlite3.Error as exc:
-        raise PalaceSnapshotError(f"snapshot SQLite integrity check failed: {exc}") from exc
-    verdict = str(result[0]) if result else "missing"
-    if verdict != "ok":
-        raise PalaceSnapshotError(f"snapshot SQLite integrity check did not return ok: {verdict}")
-    return verdict
+        raise PalaceSnapshotError(f"snapshot SQLite structural check failed: {exc}") from exc
+    if actual != expected:
+        raise PalaceSnapshotError("snapshot SQLite page count, freelist or schema hash mismatch")
+    return actual
+
+
+def _sqlite_quick_check(snapshot: Path) -> str:
+    from .snapshot_verification import sqlite_check
+
+    return sqlite_check(snapshot.resolve(), "quick_check")
+
+
+def verify_weekly_snapshot(backup_root, *, palace_path, budget_seconds=7200):
+    from .snapshot_verification import verify_weekly_snapshot as verify_weekly
+
+    return verify_weekly(backup_root, palace_path=palace_path, budget_seconds=budget_seconds)
 
 
 def read_catalog(sqlite_path: Path) -> list[dict[str, Any]]:
@@ -465,28 +507,67 @@ def read_catalog(sqlite_path: Path) -> list[dict[str, Any]]:
     ]
 
 
-def _copy_tree_no_links(source: Path, destination: Path) -> tuple[int, int]:
-    """Copy a directory, refusing reparse points, returning (bytes, files)."""
+def _copy_workers() -> int:
+    raw = os.environ.get(COPY_WORKERS_ENV, "").strip()
+    try:
+        requested = int(raw) if raw else DEFAULT_COPY_WORKERS
+    except ValueError:
+        requested = DEFAULT_COPY_WORKERS
+    return max(1, min(MAX_COPY_WORKERS, requested))
+
+
+def _plan_tree_copy(source: Path, destination: Path) -> list[tuple[Path, Path]]:
+    """Create the destination folders and return the (source, destination) file pairs.
+
+    Walks in the same order the copy used to, and refuses reparse points and
+    unsupported entries before any file is copied.
+    """
 
     if _is_link_or_reparse(source):
         raise PalaceSnapshotError(f"refusing to copy a reparse point: {source}")
     destination.mkdir(parents=True, exist_ok=False)
-    total_bytes = 0
-    total_files = 0
+    pairs: list[tuple[Path, Path]] = []
     for entry in sorted(source.iterdir(), key=lambda p: p.name.lower()):
         if _is_link_or_reparse(entry):
             raise PalaceSnapshotError(f"refusing to copy a reparse point: {entry}")
         if entry.is_dir():
-            child_bytes, child_files = _copy_tree_no_links(entry, destination / entry.name)
-            total_bytes += child_bytes
-            total_files += child_files
+            pairs.extend(_plan_tree_copy(entry, destination / entry.name))
         elif entry.is_file():
-            shutil.copy2(entry, destination / entry.name)
-            total_bytes += (destination / entry.name).stat().st_size
-            total_files += 1
+            pairs.append((entry, destination / entry.name))
         else:
             raise PalaceSnapshotError(f"unsupported filesystem entry: {entry}")
-    return total_bytes, total_files
+    return pairs
+
+
+def _copy_planned_files(pairs: list[tuple[Path, Path]], *, workers: int) -> list[int]:
+    """Copy every pair and return the destination sizes in input order.
+
+    The first failure is raised as soon as it happens, not after the files copied
+    before it, and the copies not yet started are cancelled.
+    """
+
+    def copy_one(pair: tuple[Path, Path]) -> int:
+        source, destination = pair
+        shutil.copy2(source, destination)
+        return destination.stat().st_size
+
+    if workers <= 1 or len(pairs) <= 1:
+        return [copy_one(pair) for pair in pairs]
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="mempalace-snapshot-copy"
+    ) as pool:
+        futures = [pool.submit(copy_one, pair) for pair in pairs]
+        try:
+            done, _ = wait(futures, return_when=FIRST_EXCEPTION)
+            for future in done:
+                failure = future.exception()
+                if failure is not None:
+                    raise failure
+            return [future.result() for future in futures]
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
 
 
 # --------------------------------------------------------------------------
@@ -582,8 +663,8 @@ def stage_palace_snapshot(
     ``<staging_dir>/backup-snapshot-receipt.json``.  The staged restore set
     itself lives in ``<staging_dir>/palace``.
 
-    ``verify=True`` (default) is the original, self-contained behavior: the
-    sqlite ``PRAGMA integrity_check`` and the full-tree content-identity hash
+    ``verify=True`` (default) is the self-contained nightly behavior: the
+    sqlite ``PRAGMA quick_check`` and the full-tree content-identity hash
     both run inline, and the receipt is written with ``status="complete"``
     and all three proof flags true.
 
@@ -634,12 +715,10 @@ def stage_palace_snapshot(
             sqlite_result = _snapshot_sqlite(
                 source_sqlite, staged_root / "chroma.sqlite3", progress=progress
             )
-            # A growing palace makes this non-linearly slower (memsys#423: 26
-            # minutes on a 25 GiB database) and is exactly what verify=False
-            # defers to the separate Verify-PalaceSnapshotStaging lane.
-            integrity = (
-                _sqlite_integrity_check(staged_root / "chroma.sqlite3") if verify else "deferred"
-            )
+            # Nightly structural verification runs only against the COPY.
+            # Full index/table and UNIQUE validation has its own weekly budget.
+            quick = _sqlite_quick_check(staged_root / "chroma.sqlite3") if verify else "deferred"
+            integrity = "deferred-weekly" if verify else "deferred"
 
             # The snapshot's own catalog decides what else belongs in the
             # restore set. Reading the live catalog instead would let a
@@ -649,7 +728,10 @@ def stage_palace_snapshot(
                 {entry["vectorSegmentId"] for entry in collections if entry["vectorSegmentId"]}
             )
 
-            staged_entries: list[dict[str, Any]] = []
+            # Plan every copy first (folders, link refusal, file order), then copy all
+            # files in one pool. Counts are filled in from the sizes afterwards, so the
+            # entries and their order are the same as with the one-file-at-a-time loop.
+            planned: list[tuple[dict[str, Any], list[tuple[Path, Path]]]] = []
             for segment_id in referenced:
                 segment_source = palace_root / segment_id
                 if not segment_source.is_dir():
@@ -659,27 +741,31 @@ def stage_palace_snapshot(
                     raise PalaceSnapshotError(
                         f"catalog references a missing vector segment directory: {segment_id}"
                     )
-                seg_bytes, seg_files = _copy_tree_no_links(segment_source, staged_root / segment_id)
-                staged_entries.append(
-                    {
-                        "relativePath": segment_id,
-                        "kind": "vector-segment",
-                        "bytes": seg_bytes,
-                        "fileCount": seg_files,
-                    }
+                planned.append(
+                    (
+                        {
+                            "relativePath": segment_id,
+                            "kind": "vector-segment",
+                            "bytes": 0,
+                            "fileCount": 0,
+                        },
+                        _plan_tree_copy(segment_source, staged_root / segment_id),
+                    )
                 )
 
             for name in STATIC_INCLUDES:
                 candidate = palace_root / name
                 if candidate.is_file() and not _is_link_or_reparse(candidate):
-                    shutil.copy2(candidate, staged_root / name)
-                    staged_entries.append(
-                        {
-                            "relativePath": name,
-                            "kind": "chroma-marker",
-                            "bytes": (staged_root / name).stat().st_size,
-                            "fileCount": 1,
-                        }
+                    planned.append(
+                        (
+                            {
+                                "relativePath": name,
+                                "kind": "chroma-marker",
+                                "bytes": 0,
+                                "fileCount": 0,
+                            },
+                            [(candidate, staged_root / name)],
+                        )
                     )
 
             metadata_root = palace_root / ".mempalace"
@@ -698,21 +784,31 @@ def stage_palace_snapshot(
                 staged_metadata.mkdir(parents=True, exist_ok=False)
                 for child in sorted(metadata_root.iterdir(), key=lambda p: p.name.lower()):
                     if child.is_dir():
-                        child_bytes, child_files = _copy_tree_no_links(
-                            child, staged_metadata / child.name
-                        )
+                        child_pairs = _plan_tree_copy(child, staged_metadata / child.name)
                     else:
-                        shutil.copy2(child, staged_metadata / child.name)
-                        child_bytes = (staged_metadata / child.name).stat().st_size
-                        child_files = 1
-                    staged_entries.append(
-                        {
-                            "relativePath": f".mempalace/{child.name}",
-                            "kind": "palace-metadata",
-                            "bytes": child_bytes,
-                            "fileCount": child_files,
-                        }
+                        child_pairs = [(child, staged_metadata / child.name)]
+                    planned.append(
+                        (
+                            {
+                                "relativePath": f".mempalace/{child.name}",
+                                "kind": "palace-metadata",
+                                "bytes": 0,
+                                "fileCount": 0,
+                            },
+                            child_pairs,
+                        )
                     )
+
+            sizes = _copy_planned_files(
+                [pair for _, pairs in planned for pair in pairs], workers=_copy_workers()
+            )
+            staged_entries: list[dict[str, Any]] = []
+            offset = 0
+            for entry, pairs in planned:
+                entry["bytes"] = sum(sizes[offset : offset + len(pairs)])
+                entry["fileCount"] = len(pairs)
+                offset += len(pairs)
+                staged_entries.append(entry)
 
             # Quiescence proof: no other connection committed across the window.
             final_data_version = witness.observe()
@@ -777,7 +873,7 @@ def stage_palace_snapshot(
             "contentIdentityDigest": None,
             # The copy phase DID prove the lease (reaching this line means the
             # clean-client lease context manager completed without raising).
-            # It deliberately did NOT run integrity_check or hashing.
+            # It deliberately did NOT run quick_check or hashing.
             "leaseProven": True,
             "snapshotConsistencyProven": False,
             "contentIdentityProven": False,
@@ -829,6 +925,7 @@ def stage_palace_snapshot(
         "sqliteSnapshot": {
             **sqlite_result,
             "integrityCheck": integrity,
+            "quickCheck": quick,
         },
         "stagedEntries": staged_entries,
         "contentIdentity": content_identity,
@@ -847,7 +944,7 @@ def stage_palace_snapshot(
 
 
 def verify_staged_snapshot(staging_dir: str | os.PathLike[str]) -> dict[str, Any]:
-    """Finish a deferred verification: sqlite integrity_check + first hashing.
+    """Finish deferred nightly verification: sqlite quick_check + first hashing.
 
     Companion to ``stage_palace_snapshot(..., verify=False)``. That call
     copies the palace and writes an interim receipt with
@@ -871,11 +968,17 @@ def verify_staged_snapshot(staging_dir: str | os.PathLike[str]) -> dict[str, Any
     attempted, which is a different fact than "attempted and failed".
     """
 
-    staging = Path(staging_dir).expanduser().resolve(strict=True)
+    from .snapshot_verification import isolated_tree, no_links, outside_live, write_snapshot_json
+
+    staging = Path(staging_dir).expanduser().absolute()
+    no_links(staging, staging.parent)
+    staging = staging.resolve(strict=True)
     staged_root = staging / "palace"
     manifest_path = staging / STAGING_MANIFEST_FILENAME
     receipt_path = staging / SNAPSHOT_RECEIPT_FILENAME
 
+    no_links(manifest_path, staging.parent)
+    no_links(receipt_path, staging.parent)
     if not manifest_path.is_file():
         raise PalaceSnapshotError(
             f"staging manifest is missing; cannot verify (was verify=False ever run here?): {manifest_path}"
@@ -888,6 +991,9 @@ def verify_staged_snapshot(staging_dir: str | os.PathLike[str]) -> dict[str, Any
         ) from exc
     if manifest.get("schema") != STAGING_MANIFEST_SCHEMA:
         raise PalaceSnapshotError(f"unexpected staging manifest schema: {manifest.get('schema')}")
+
+    outside_live(staging, Path(manifest["palaceRoot"]).expanduser().resolve())
+    isolated_tree(staging, staging.parent)
 
     staged_sqlite = staged_root / "chroma.sqlite3"
     if not staged_sqlite.is_file():
@@ -927,14 +1033,18 @@ def verify_staged_snapshot(staging_dir: str | os.PathLike[str]) -> dict[str, Any
             },
             "durationSeconds": round(time.monotonic() - started, 3),
         }
-        with receipt_path.open("w", encoding="utf-8", newline="\n") as stream:
-            json.dump(failure, stream, ensure_ascii=True, indent=2, sort_keys=True)
-            stream.write("\n")
+        write_snapshot_json(receipt_path, failure)
         failure["receiptPath"] = str(receipt_path)
         return failure
 
     try:
-        integrity = _sqlite_integrity_check(staged_sqlite)
+        quick = _sqlite_quick_check(staged_sqlite)
+        from .snapshot_verification import sqlite_structure
+
+        structure = sqlite_structure(staged_sqlite.resolve())
+        if sqlite_result.get("structure") != structure:
+            raise PalaceSnapshotError("snapshot SQLite structural check mismatch")
+        integrity = "deferred-weekly"
     except PalaceSnapshotError as exc:
         return _write_failure(str(exc), integrity_result="failed")
 
@@ -974,7 +1084,7 @@ def verify_staged_snapshot(staging_dir: str | os.PathLike[str]) -> dict[str, Any
         "palaceRoot": palace_root_text,
         "stagedRoot": staged_root_text,
         "lease": lease_record,
-        "sqliteSnapshot": {**sqlite_result, "integrityCheck": integrity},
+        "sqliteSnapshot": {**sqlite_result, "integrityCheck": integrity, "quickCheck": quick},
         "stagedEntries": staged_entries,
         "contentIdentity": content_identity,
         "contentIdentityDigest": identity_digest,
@@ -988,9 +1098,7 @@ def verify_staged_snapshot(staging_dir: str | os.PathLike[str]) -> dict[str, Any
         },
         "durationSeconds": round(time.monotonic() - started, 3),
     }
-    with receipt_path.open("w", encoding="utf-8", newline="\n") as stream:
-        json.dump(receipt, stream, ensure_ascii=True, indent=2, sort_keys=True)
-        stream.write("\n")
+    write_snapshot_json(receipt_path, receipt)
     receipt["receiptPath"] = str(receipt_path)
     return receipt
 
@@ -1009,7 +1117,11 @@ def verify_snapshot_receipt(
     unpacking every file.
     """
 
-    path = Path(receipt_path).expanduser().resolve(strict=True)
+    from .snapshot_verification import isolated_tree, no_links, outside_live
+
+    path = Path(receipt_path).expanduser().absolute()
+    no_links(path, path.parent.parent)
+    path = path.resolve(strict=True)
     receipt = json.loads(path.read_text(encoding="utf-8"))
     problems: list[str] = []
 
@@ -1034,12 +1146,25 @@ def verify_snapshot_receipt(
         problems.append("content-identity-digest-mismatch")
 
     root = (
-        Path(staged_root).expanduser().resolve()
+        Path(staged_root).expanduser().absolute()
         if staged_root
         else Path(receipt.get("stagedRoot", ""))
     )
     checked = 0
-    if root and root.is_dir():
+    isolated = False
+    palace_root = receipt.get("palaceRoot")
+    if not isinstance(palace_root, str) or not palace_root:
+        # A missing or non-string live root is a structured problem, not a
+        # KeyError/TypeError traceback; isolation stays unproven (Bugbot r4419966501).
+        problems.append(f"staged-tree-isolation:invalid-palaceRoot:{type(palace_root).__name__}")
+    else:
+        try:
+            isolated_tree(root, root.parent)
+            outside_live(root.resolve(), Path(palace_root).expanduser().resolve())
+            isolated = True
+        except (PalaceSnapshotError, OSError) as exc:
+            problems.append(f"staged-tree-isolation:{exc}")
+    if isolated and root.is_dir():
         present = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
         expected = {f["relativePath"] for f in files}
         for missing in sorted(expected - present):
@@ -1060,6 +1185,8 @@ def verify_snapshot_receipt(
     else:
         problems.append("staged-root-unavailable")
 
+    from .snapshot_verification import weekly_status
+
     return {
         "schema": "mempalace-backup-snapshot-verification/v1",
         "generatedAt": _utc_now(),
@@ -1070,6 +1197,7 @@ def verify_snapshot_receipt(
         "fileCount": len(files),
         "valid": not problems,
         "problems": problems,
+        "weeklyVerification": weekly_status(path, receipt),
     }
 
 
@@ -1109,16 +1237,72 @@ def _print(payload: dict[str, Any], as_json: bool) -> None:
         print(f"  Identity:       {payload.get('contentIdentityDigest')}")
         print(f"  Duration:       {payload.get('durationSeconds')}s")
         return
-    print(f"MemPalace snapshot verification: valid={payload.get('valid')}")
+    from .snapshot_verification import receipt_verification_exit_code
+
+    outcome = {0: "complete", 2: "failed", 3: "warning"}[receipt_verification_exit_code(payload)]
+    print(
+        f"MemPalace snapshot verification: outcome={outcome} nightly-valid={payload.get('valid')}"
+    )
     print(f"  Files:    {payload.get('fileCount')}  hashed={payload.get('hashesVerified')}")
+    weekly = payload.get("weeklyVerification")
+    if weekly:
+        print(f"  Weekly full integrity: {weekly['status']}")
+        if weekly.get("problem"):
+            print(f"  WEEKLY    {weekly['problem']}")
+        for warning in weekly.get("warnings", []):
+            print(f"  WARNING   {warning}")
     for problem in payload.get("problems", []):
         print(f"  PROBLEM   {problem}")
+
+
+def _run_weekly_cli(args) -> int:
+    if args.verify_receipt or args.verify_staged_dir or args.staging_dir:
+        raise PalaceSnapshotError("weekly verification cannot be combined with snapshot actions")
+    result = verify_weekly_snapshot(
+        args.weekly_verify_root,
+        palace_path=args.palace_path,
+        budget_seconds=args.weekly_budget_seconds,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+    else:
+        print(f"MemPalace weekly integrity: {result['status']}")
+        if result.get("message"):
+            print(result["message"])
+    return 0 if result["status"] == "complete" else 2
+
+
+def _cli_failure(args, exc):
+    if args.weekly_verify_root:
+        from .snapshot_verification import WEEKLY_SCHEMA
+
+        return {
+            "schema": WEEKLY_SCHEMA,
+            "status": "error",
+            "generatedAt": _utc_now(),
+            "caller": "mempalace-weekly-integrity",
+            "mutationIntent": "weekly-sidecar-only",
+            "message": str(exc),
+        }
+    return {
+        "schema": SNAPSHOT_RECEIPT_SCHEMA,
+        "status": "error",
+        "generatedAt": _utc_now(),
+        "leaseProven": False,
+        "snapshotConsistencyProven": False,
+        "contentIdentityProven": False,
+        "message": str(exc),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mempalace backup-snapshot")
     parser.add_argument("--palace-path", default=str(Path.home() / ".mempalace" / "palace"))
     parser.add_argument("--staging-dir", default="")
+    parser.add_argument(
+        "--weekly-verify-root", default="", help="Full check of latest complete COPY"
+    )
+    parser.add_argument("--weekly-budget-seconds", type=float, default=7200)
     parser.add_argument("--verify-receipt", default="", help="Verify an existing receipt instead")
     parser.add_argument(
         "--staged-root", default="", help="Override staged root during verification"
@@ -1127,7 +1311,7 @@ def main(argv: list[str] | None = None) -> int:
         "--verify-staged-dir",
         default="",
         help=(
-            "Finish a deferred verification (integrity_check + first hashing) for a "
+            "Finish a deferred nightly verification (quick_check + first hashing) for a "
             "generation staged earlier with --defer-verification"
         ),
     )
@@ -1138,7 +1322,7 @@ def main(argv: list[str] | None = None) -> int:
         "--defer-verification",
         action="store_true",
         help=(
-            "Copy the palace only; skip PRAGMA integrity_check and content-identity "
+            "Copy the palace only; skip PRAGMA quick_check and content-identity "
             "hashing so a separately scheduled, separately timed lane can run "
             "--verify-staged-dir against this generation afterward"
         ),
@@ -1147,6 +1331,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.weekly_verify_root:
+            return _run_weekly_cli(args)
         if args.verify_receipt:
             result = verify_snapshot_receipt(
                 args.verify_receipt,
@@ -1154,7 +1340,9 @@ def main(argv: list[str] | None = None) -> int:
                 verify_hashes=not args.skip_hash_verification,
             )
             _print(result, args.json)
-            return 0 if result["valid"] else 2
+            from .snapshot_verification import receipt_verification_exit_code
+
+            return receipt_verification_exit_code(result)
         if args.verify_staged_dir:
             receipt = verify_staged_snapshot(args.verify_staged_dir)
             _print(receipt, args.json)
@@ -1171,19 +1359,12 @@ def main(argv: list[str] | None = None) -> int:
         _print(receipt, args.json)
         return 0
     except (PalaceSnapshotError, OSError, ValueError) as exc:
-        failure = {
-            "schema": SNAPSHOT_RECEIPT_SCHEMA,
-            "status": "error",
-            "generatedAt": _utc_now(),
-            "leaseProven": False,
-            "snapshotConsistencyProven": False,
-            "contentIdentityProven": False,
-            "message": str(exc),
-        }
+        failure = _cli_failure(args, exc)
         if args.json:
             print(json.dumps(failure, ensure_ascii=True, separators=(",", ":"), sort_keys=True))
         else:
-            print(f"MemPalace snapshot failed: {exc}", file=sys.stderr)
+            action = "weekly verification" if args.weekly_verify_root else "snapshot"
+            print(f"MemPalace {action} failed: {exc}", file=sys.stderr)
         return 1
 
 

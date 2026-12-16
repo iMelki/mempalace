@@ -785,8 +785,9 @@ deleted exactly one row.
 The managed path recomputes SHA-256 from the fetched document and compares it
 with the receipt-stamped output hash when present. Prefer HOLD (memsys#677 /
 issue-57 bench): everyday purge deletes always use exact ID plus source /
-receipt / content-hash metadata `where` and never attach `where_document`
-`$regex` on that hot path — including legacy/missing or stale hash rows.
+receipt / version metadata `where` and never attach `where_document`
+`$regex` on that hot path. Legacy rows without version metadata and rows with a
+stale hash cannot be pinned by the store, so they are held and skipped instead.
 Malformed hashes and empty rows without a matching stamped hash fail closed.
 The pre-delete snapshot comparison, exclusive managed-write scope, exactly-one
 delete accounting, and survivor readback remain unchanged. This protects

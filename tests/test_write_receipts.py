@@ -23,6 +23,7 @@ from mempalace.convo_miner import _process_conversation_file
 from mempalace.miner import process_file
 from mempalace.normalize import normalize
 from mempalace.palace import MineAlreadyRunning, mine_palace_lock
+from mempalace.palace_identity import PalaceIdentity, capture_palace_identity
 from mempalace.provenance import managed_adapter_ingest
 from mempalace.receipt_verifier import load_and_validate_receipt, verify_receipt
 from mempalace.sources.base import (
@@ -54,6 +55,13 @@ from mempalace.write_receipts import (
 )
 
 _THREAD_TEST_TIMEOUT_SECONDS = 10.0
+
+
+def _locked_identity(target):
+    """What a lock factory yields: the identity of the palace it locked."""
+    if isinstance(target, PalaceIdentity):
+        return target
+    return capture_palace_identity(target, create=True)
 
 
 def test_managed_receipt_requirement_preserves_receipt_free_dry_runs():
@@ -281,7 +289,7 @@ def _seed_receipted_recovery_source(tmp_path):
     return palace, store, collection, source_locator, baseline, snapshot
 
 
-def _begin_recovery_rewrite(store, source_locator, baseline, snapshot):
+def _begin_recovery_rewrite(store, source_locator, baseline, snapshot, extra_snapshots=None):
     run = store.create_run(caller="test-runner", mode="test", config={"fixture": 2})
     source_hash = sha256_bytes(b"replacement source")
     session = store.begin_source(
@@ -296,7 +304,7 @@ def _begin_recovery_rewrite(store, source_locator, baseline, snapshot):
     session.supersede(baseline, reason="test-rewrite")
     recovery_path = store.prepare_rewrite_recovery(
         session=session,
-        snapshots={"drawers": snapshot},
+        snapshots={"drawers": snapshot, **(extra_snapshots or {})},
         source_file=source_locator,
         local_path=False,
         previous_receipt=baseline,
@@ -539,11 +547,23 @@ def test_changed_project_source_to_zero_output_purges_prior_and_legacy_rows(tmp_
     first = _current_for_path(store, source)
     collection.rows["legacy-drawer"] = (
         "legacy semantic output",
-        {"source_file": str(source), "wing": "project", "room": "general"},
+        {
+            "source_file": str(source),
+            "wing": "project",
+            "room": "general",
+            "chunk_index": 0,
+            "filed_at": "2026-01-01T00:00:00",
+        },
     )
     closets.rows["legacy-closet"] = (
         "legacy index output",
-        {"source_file": str(source), "wing": "project", "room": "general"},
+        {
+            "source_file": str(source),
+            "wing": "project",
+            "room": "general",
+            "chunk_index": 0,
+            "filed_at": "2026-01-01T00:00:00",
+        },
     )
 
     source.write_text("now tiny", encoding="utf-8")
@@ -977,7 +997,13 @@ def test_changed_conversation_to_zero_output_replaces_every_prior_row(tmp_path):
     first_ids = {item["id"] for item in first["outputs"]["identities"]}
     collection.rows["legacy-conversation-row"] = (
         "legacy transcript output",
-        {"source_file": str(source), "wing": "conversations", "room": "general"},
+        {
+            "source_file": str(source),
+            "wing": "conversations",
+            "room": "general",
+            "chunk_index": 0,
+            "filed_at": "2026-01-01T00:00:00",
+        },
     )
 
     source.write_text("now tiny", encoding="utf-8")
@@ -1228,7 +1254,7 @@ def test_conversation_lock_precedes_read_so_newest_source_bytes_win(tmp_path, mo
 
     @contextmanager
     def no_palace_lock(_palace_path):
-        yield
+        yield _locked_identity(_palace_path)
 
     monkeypatch.setattr(convo_miner_module, "mine_lock", ordered_lock)
     monkeypatch.setattr(convo_miner_module, "mine_palace_lock", no_palace_lock)
@@ -1283,7 +1309,7 @@ def test_conversation_mine_uses_palace_wide_cross_process_lock(tmp_path, monkeyp
         assert path == str(tmp_path / "palace")
         held = True
         try:
-            yield
+            yield _locked_identity(path)
         finally:
             held = False
 
@@ -1982,7 +2008,7 @@ def test_direct_replacement_between_validation_and_delete_survives_and_blocks_pu
     assert _current_for_path(store, source)["receipt_id"] == first["receipt_id"]
 
 
-def test_matching_stamped_hash_uses_metadata_binding_without_document_regex(tmp_path):
+def test_matching_stamped_hash_is_part_of_the_ownership_filter(tmp_path):
     _, _, collection, _, _, _ = _seed_receipted_recovery_source(tmp_path)
     document, metadata = collection.rows["baseline-row"]
     row = write_receipts_module._validated_collection_row(
@@ -1990,18 +2016,24 @@ def test_matching_stamped_hash_uses_metadata_binding_without_document_regex(tmp_
         (document, metadata, None),
     )
 
-    where, where_document = write_receipts_module._delete_filters_for_validated_row(row)
+    where = write_receipts_module._delete_filter_for_validated_row(row)
 
-    assert where_document is None
     assert {META_OUTPUT_CONTENT_HASH: sha256_bytes(document.encode("utf-8"))} in where["$and"]
 
 
 @pytest.mark.parametrize("hash_state", ["missing", "stale"])
-def test_legacy_or_stale_hash_uses_metadata_where_without_document_regex(tmp_path, hash_state):
-    """Prefer HOLD (#677): missing/stale hash still deletes via ids+where, not regex."""
+def test_legacy_or_stale_hash_is_held_without_document_regex(tmp_path, hash_state):
+    """Prefer HOLD (#677): a missing/stale hash never falls back to a document regex.
+
+    Adapted from main's ids+where test: on dev such a row (no content hash and no
+    chunk_index+filed_at pin, or a hash that is not its document's) cannot be pinned at
+    the storage boundary, so no filter is built and the row is held instead of deleted.
+    """
     _, _, collection, _, _, _ = _seed_receipted_recovery_source(tmp_path)
     document, metadata = collection.rows["baseline-row"]
     metadata = dict(metadata)
+    metadata.pop("chunk_index", None)
+    metadata.pop("filed_at", None)
     if hash_state == "missing":
         metadata.pop(META_OUTPUT_CONTENT_HASH)
     else:
@@ -2011,16 +2043,7 @@ def test_legacy_or_stale_hash_uses_metadata_where_without_document_regex(tmp_pat
         (document, metadata, None),
     )
 
-    where, where_document = write_receipts_module._delete_filters_for_validated_row(row)
-
-    assert where_document is None
-    assert isinstance(where, dict)
-    clauses = where["$and"] if "$and" in where else [where]
-    assert any(META_SOURCE_IDENTITY in clause for clause in clauses)
-    if hash_state == "stale":
-        assert {META_OUTPUT_CONTENT_HASH: metadata[META_OUTPUT_CONTENT_HASH]} in clauses
-    else:
-        assert all(META_OUTPUT_CONTENT_HASH not in clause for clause in clauses)
+    assert write_receipts_module._delete_filter_for_validated_row(row) is None
 
 
 def test_stale_hash_on_empty_row_fails_closed(tmp_path):
@@ -2032,7 +2055,7 @@ def test_stale_hash_on_empty_row_fails_closed(tmp_path):
     )
 
     with pytest.raises(ReceiptRecoveryError, match="stale content hash on empty row"):
-        write_receipts_module._delete_filters_for_validated_row(row)
+        write_receipts_module._delete_filter_for_validated_row(row)
 
 
 def test_real_chroma_large_stamped_row_purges_without_compiling_document_regex(tmp_path):
@@ -2362,6 +2385,42 @@ def test_identity_selector_rejects_contradictory_foreign_source_file(tmp_path):
     assert "foreign-file" in collection.rows
 
 
+def test_wrapper_delete_is_used_with_ids_and_ownership_filter_only(tmp_path):
+    seen = []
+
+    class OwnerFilterWrapper:
+        def __init__(self, raw):
+            self._collection = raw
+
+        def get(self, **kwargs):
+            return self._collection.get(**kwargs)
+
+        def delete(self, *, ids=None, where=None):
+            seen.append({"ids": ids, "where": where})
+            self._collection.delete(ids=ids, where=where)
+
+    _, store, raw, source_locator, baseline, snapshot = _seed_receipted_recovery_source(tmp_path)
+    rewrite, recovery_path = _begin_recovery_rewrite(store, source_locator, baseline, snapshot)
+    wrapper = OwnerFilterWrapper(raw)
+
+    with _managed_write_scope(store):
+        deleted = purge_managed_source_snapshot(
+            wrapper,
+            snapshot,
+            recovery_path=recovery_path,
+            collection_name="drawers",
+            source_file=source_locator,
+            source_identity=baseline["source"]["identity"],
+            local_path=False,
+        )
+
+    assert deleted == ["baseline-row"]
+    assert [call["ids"] for call in seen] == [["baseline-row"]]
+    assert raw.rows == {}
+    assert recovery_path.exists()
+    assert rewrite.receipt_id
+
+
 def test_exact_delete_uses_capable_raw_collection_behind_legacy_wrapper(tmp_path):
     """Prefer HOLD (#677): unwrap to raw when wrapper cannot take metadata where."""
 
@@ -2397,10 +2456,8 @@ def test_exact_delete_uses_capable_raw_collection_behind_legacy_wrapper(tmp_path
     assert rewrite.receipt_id
 
 
-def test_exact_delete_fails_closed_when_wrapper_cannot_forward_ownership_filter(tmp_path):
-    """Prefer HOLD (#677): fail closed when neither wrapper nor raw can take where."""
-
-    class UnsupportedDeleteWrapper:
+def test_delete_fails_closed_when_the_collection_cannot_take_an_ownership_filter(tmp_path):
+    class IdsOnlyWrapper:
         def __init__(self, raw):
             self.raw = raw  # deliberately not `_collection` — no unwrap path
 
@@ -2408,15 +2465,14 @@ def test_exact_delete_fails_closed_when_wrapper_cannot_forward_ownership_filter(
             return self.raw.get(**kwargs)
 
         def delete(self, *, ids=None):
-            # ids-only; cannot forward ownership metadata where
             self.raw.delete(ids=ids)
 
     _, store, raw, source_locator, baseline, snapshot = _seed_receipted_recovery_source(tmp_path)
     _, recovery_path = _begin_recovery_rewrite(store, source_locator, baseline, snapshot)
-    wrapper = UnsupportedDeleteWrapper(raw)
+    wrapper = IdsOnlyWrapper(raw)
 
     with _managed_write_scope(store):
-        with pytest.raises(ReceiptRecoveryError, match="ownership-bound conditional deletion"):
+        with pytest.raises(ReceiptRecoveryError, match="ownership-bound deletion"):
             purge_managed_source_snapshot(
                 wrapper,
                 snapshot,
@@ -2431,7 +2487,9 @@ def test_exact_delete_fails_closed_when_wrapper_cannot_forward_ownership_filter(
     assert recovery_path.exists()
 
 
-def test_stale_stored_content_hash_is_deleted_only_by_exact_snapshot_document(tmp_path):
+def test_stale_stored_content_hash_row_is_held_and_never_deleted(tmp_path):
+    # Round 3: a hash that is not the hash of its document cannot pin that document at the
+    # store, so the row is recorded and left in place instead of deleted.
     _, store, collection, source_locator, baseline, _ = _seed_receipted_recovery_source(tmp_path)
     original_document, original_metadata = collection.rows["baseline-row"]
     assert original_metadata[META_OUTPUT_CONTENT_HASH] == sha256_bytes(
@@ -2462,8 +2520,13 @@ def test_stale_stored_content_hash_is_deleted_only_by_exact_snapshot_document(tm
             local_path=False,
         )
 
-    assert deleted == ["baseline-row"]
-    assert collection.rows == {}
+    assert deleted == []
+    assert collection.rows["baseline-row"][0] == "STALE NOISE"
+    assert collection.delete_calls == 0
+    hold = recovery_path.with_name(recovery_path.name + ".hold")
+    assert json.loads(hold.read_text(encoding="utf-8"))["collections"]["drawers"]["item_ids"] == [
+        "baseline-row"
+    ]
 
 
 def test_pre_purge_validation_rejects_removed_rows_without_deleting(tmp_path):
@@ -4464,7 +4527,13 @@ def test_receiptless_raw_local_alias_is_purged_safely(tmp_path):
     collection = _MemoryCollection()
     collection.rows["legacy-alias"] = (
         "legacy",
-        {"source_file": str(raw_alias), "wing": "project", "room": "general"},
+        {
+            "source_file": str(raw_alias),
+            "wing": "project",
+            "room": "general",
+            "chunk_index": 0,
+            "filed_at": "2026-01-01T00:00:00",
+        },
     )
 
     process_file(
@@ -4613,7 +4682,7 @@ def test_managed_adapter_lock_covers_source_read_through_write(tmp_path, monkeyp
 
     @contextmanager
     def no_palace_lock(_palace_path):
-        yield
+        yield _locked_identity(_palace_path)
 
     monkeypatch.setattr(provenance_module, "mine_palace_lock", no_palace_lock)
     monkeypatch.setattr(provenance_module, "mine_lock", thread_lock)
@@ -4696,7 +4765,7 @@ def test_managed_adapter_palace_lock_serializes_cross_source_writes(tmp_path, mo
             lock_state["active"] += 1
             lock_state["maximum"] = max(lock_state["maximum"], lock_state["active"])
             try:
-                yield
+                yield _locked_identity(_palace_path)
             finally:
                 lock_state["active"] -= 1
 

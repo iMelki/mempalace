@@ -18,6 +18,7 @@ import time
 
 import pytest
 
+from mempalace.palace_identity import capture_palace_identity, lock_digest
 from mempalace.palace import (
     MineAlreadyRunning,
     mine_global_lock,
@@ -160,12 +161,11 @@ def test_lock_path_sentinels_persist_after_release(tmp_path, monkeypatch):
     palace = str(tmp_path / "palace")
     with mine_palace_lock(palace):
         pass
-    normalized_palace = os.path.normcase(os.path.realpath(os.path.expanduser(palace)))
     palace_lock = (
         tmp_path
         / ".mempalace"
         / "locks"
-        / ("mine_palace_" + hashlib.sha256(normalized_palace.encode()).hexdigest()[:16] + ".lock")
+        / ("mine_palace_" + lock_digest(capture_palace_identity(palace).key) + ".lock")
     )
     assert palace_lock.is_file()
     palace_identity = (palace_lock.stat().st_dev, palace_lock.stat().st_ino)

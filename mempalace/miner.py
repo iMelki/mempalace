@@ -38,6 +38,7 @@ from .mine_exclusions import (
     load_variant_settings,
     read_project_config,
 )
+from .palace_identity import PalaceIdentity, capture_palace_identity
 from .receipt_verifier import ReceiptVerificationError, verify_receipt
 from .mine_progress import (
     MineManifestDrift,
@@ -55,6 +56,7 @@ from .mine_progress import (
     validate_source_bytes,
 )
 from .write_receipts import (
+    LegacyReceiptUnreadableError,
     ManagedRunIdentity,
     ReceiptError,
     ReceiptIdentityError,
@@ -877,15 +879,55 @@ def _build_drawer_metadata(
     return metadata
 
 
+def _names_the_palace(palace_path, identity: PalaceIdentity) -> bool:
+    """True when ``palace_path`` is a spelling of the directory ``identity`` was captured on."""
+    try:
+        return capture_palace_identity(palace_path).key == identity.key
+    except OSError:
+        return False
+
+
 def add_drawer(
-    collection, wing: str, room: str, content: str, source_file: str, chunk_index: int, agent: str
+    collection,
+    wing: str,
+    room: str,
+    content: str,
+    source_file: str,
+    chunk_index: int,
+    agent: str,
+    palace_path: Optional[str] = None,
 ):
     """Add one drawer to the palace.
 
     Kept for backward compatibility with external callers. In-tree the
     miner uses ``_build_drawer_metadata`` + a batched ``collection.upsert``
     to amortize the embedding model's forward-pass cost across chunks.
+
+    The write holds the exclusive palace write lock of the palace the collection came
+    from: a collection returned by ``get_collection`` carries the palace identity captured
+    when it was opened (its origin). The lock is bound to that identity, which is verified
+    and never resolved again. ``palace_path`` is optional and only a cross-check: when
+    given it must name the same directory (same file identity), or the call is refused
+    with ``ValueError``.
+    A collection whose origin cannot be verified (a bare ``chromadb`` collection, or a
+    directory that is no longer the one the collection was opened on) is refused too
+    (``PalaceIdentityError``), never written unlocked.
+    Raises ``PalaceWriteLocked`` when another writer holds the lock.
     """
+    identity = getattr(getattr(collection, "_origin", None), "identity", None)
+    if not isinstance(identity, PalaceIdentity):
+        raise ValueError(
+            "add_drawer refused: the collection has no verifiable palace origin. Pass a "
+            "collection returned by get_collection()."
+        )
+    # Refuse before reading or embedding anything for a moved palace, and on a filesystem
+    # with no inode, where a writer cannot prove it keeps the directory it opened.
+    identity.verify(for_write=True)
+    if palace_path is not None and not _names_the_palace(palace_path, identity):
+        raise ValueError(
+            "add_drawer refused: palace_path does not match the palace the collection "
+            "belongs to, so the lock would not cover the write."
+        )
     drawer_id = f"drawer_{wing}_{room}_{hashlib.sha256((source_file + str(chunk_index)).encode()).hexdigest()[:24]}"
     try:
         source_mtime = os.path.getmtime(source_file)
@@ -894,11 +936,10 @@ def add_drawer(
     metadata = _build_drawer_metadata(
         wing, room, source_file, chunk_index, agent, content, source_mtime
     )
-    collection.upsert(
-        documents=[content],
-        ids=[drawer_id],
-        metadatas=[metadata],
-    )
+    from .palace import exclusive_palace_writer
+
+    with exclusive_palace_writer(identity, operation="add_drawer"):
+        collection.upsert(documents=[content], ids=[drawer_id], metadatas=[metadata])
     return True
 
 
@@ -1088,6 +1129,36 @@ def _process_file_locked(
         raise
 
 
+def legacy_unreadable_report_lines(receipt_store: Optional[ReceiptStore]) -> list[str]:
+    """Run-report lines for sources whose legacy receipt scan was incomplete."""
+    flagged = receipt_store.legacy_unreadable_sources if receipt_store is not None else {}
+    if not flagged:
+        return []
+    return [
+        f"  Legacy receipts: legacy-receipt-unreadable for {len(flagged)} source(s).",
+        "    A legacy receipt event blocked on read; those sources were treated as not "
+        "complete (re-mined, fail closed per source).",
+    ]
+
+
+def _report_if_legacy_unreadable(
+    receipt_store: Optional[ReceiptStore],
+    filepath: Path,
+    display_index: int,
+    total: int,
+    source_index: int,
+) -> None:
+    """Print a progress line when this source was flagged legacy-receipt-unreadable."""
+    if receipt_store is None:
+        return
+    identity = receipt_store.source_identity(str(filepath), local_path=True)
+    if identity in receipt_store.legacy_unreadable_sources:
+        print(
+            f"  ! [{display_index:4}/{total}] source-index:{source_index} "
+            "legacy-receipt-unreadable (treated as not complete)"
+        )
+
+
 class _ReceiptedCollectionWriter:
     """Narrow adapter for helpers that only need collection.upsert()."""
 
@@ -1117,6 +1188,22 @@ class _ReceiptedCollectionWriter:
             kind=self._kind,
             local_path=True,
         )
+
+
+#: Fixed label recorded in place of the rollback wrapper's message in the FAIL receipt.
+ROLLBACK_FAILED_DIAGNOSTIC_ID = "managed-source-rollback-failed"
+
+
+def _exception_label(exc: BaseException, limit: int = 500) -> str:
+    """One line naming an exception's type and message, bounded for logs and stderr."""
+    text = " ".join(str(exc).split())
+    if len(text) > limit:
+        text = text[:limit] + "..."
+    return f"{type(exc).__module__}.{type(exc).__qualname__}: {text}"
+
+
+def _exception_type_name(exc: BaseException) -> str:
+    return f"{type(exc).__module__}.{type(exc).__qualname__}"
 
 
 def _rollback_file_mutations(
@@ -1154,7 +1241,51 @@ def _rollback_file_mutations(
         except Exception as exc:
             failures.append(exc)
     if failures:
-        raise ReceiptError("managed source rollback failed") from failures[0]
+        error = ReceiptError(
+            f"managed source rollback failed: {_exception_label(failures[0])}"
+            + (f" (+{len(failures) - 1} more)" if len(failures) > 1 else "")
+        )
+        error.rollback_failures = tuple(failures)
+        raise error from failures[0]
+
+
+def _report_failed_rollback(
+    receipt: SourceWriteReceiptSession,
+    rollback_exc: ReceiptError,
+    purge_exc: BaseException,
+    *,
+    stage: str,
+) -> None:
+    """Keep the original failure visible when a rollback also fails.
+
+    The message text goes to stderr and the exception notes only. The FAIL record
+    carries exception types and a fixed diagnostic id, never message text, not even as
+    a digest of it. Writing to stderr is best effort: a broken stderr must not hide
+    either error or skip the receipt.
+    """
+    try:
+        print(
+            f"mempalace: managed source write failed at stage {stage}: "
+            f"{_exception_label(purge_exc)}",
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:  # noqa: BLE001 - reporting must never replace the failure it reports
+        pass
+    failures = getattr(rollback_exc, "rollback_failures", ()) or ()
+    rollback_types = [_exception_type_name(failure) for failure in failures[:1]]
+    add_note = getattr(rollback_exc, "add_note", None)
+    if add_note is not None:
+        add_note(f"original failure at stage {stage}: {_exception_label(purge_exc)}")
+    if failures and failures[0] is not purge_exc and failures[0].__cause__ is None:
+        # Keep both tracebacks reachable: purge failure -> rollback failure -> wrapper.
+        failures[0].__cause__ = purge_exc
+    receipt.fail(
+        rollback_exc,
+        stage="rollback-existing",
+        cause_types=[_exception_type_name(purge_exc), *rollback_types],
+        diagnostic_id=ROLLBACK_FAILED_DIAGNOSTIC_ID,
+    )
 
 
 def _persist_file_chunks(
@@ -1378,8 +1509,8 @@ def _persist_file_chunks(
                             incomplete_purge=incomplete_purge,
                         )
                     except ReceiptError as rollback_exc:
-                        receipt.fail(rollback_exc, stage="rollback-existing")
-                        raise rollback_exc from exc
+                        _report_failed_rollback(receipt, rollback_exc, exc, stage=stage)
+                        raise rollback_exc
                 if isinstance(exc, Exception):
                     receipt.fail(exc, stage=stage)
             raise
@@ -1506,8 +1637,8 @@ def _complete_zero_output(
                             incomplete_purge=incomplete_purge,
                         )
                     except ReceiptError as rollback_exc:
-                        receipt.fail(rollback_exc, stage="rollback-existing")
-                        raise rollback_exc from exc
+                        _report_failed_rollback(receipt, rollback_exc, exc, stage=stage)
+                        raise rollback_exc
                 if isinstance(exc, Exception):
                     receipt.fail(exc, stage=stage)
             raise
@@ -1972,9 +2103,15 @@ def _verify_progress_prefix_against_palace(
     manifest_items: list,
     collection,
     closets_col,
+    wing: str,
+    rooms: list,
+    agent: str,
 ) -> int:
     """Re-prove every persisted cursor entry against the selected palace."""
+    from .mine_refresh import PrefixRefreshJournal, refresh_completed_source
+
     records = progress.records()
+    refresh = PrefixRefreshJournal(progress)
     for source_index, record in enumerate(records):
         item = manifest_items[source_index]
         filepath = source_path_for_item(project_path, item)
@@ -1983,35 +2120,19 @@ def _verify_progress_prefix_against_palace(
             raise MineProgressJournalError(
                 "mine progress belongs to a different palace or source identity"
             )
-        try:
-            with mine_lock(os.path.normcase(str(filepath))):
-                stat_before = filepath.stat()
-                source_bytes = filepath.read_bytes()
-                stat_after = filepath.stat()
-                validate_source_bytes(
-                    path=filepath,
-                    project_path=project_path,
-                    item=item,
-                    content=source_bytes,
-                    stat_before=stat_before,
-                    stat_after=stat_after,
-                )
-        except OSError as exc:
-            raise MineManifestDrift(f"source index {source_index} is no longer readable") from exc
-        receipt, verification = _verify_manifest_source_receipt(
+        refresh_completed_source(
+            journal=refresh,
+            index=source_index,
+            filepath=filepath,
+            project_path=project_path,
             receipt_store=receipt_store,
             receipt_run=receipt_run,
-            filepath=filepath,
-            item=item,
             collection=collection,
             closets_col=closets_col,
+            wing=wing,
+            rooms=rooms,
+            agent=agent,
         )
-        if receipt["receipt_id"] != record["receipt_id"]:
-            raise MineProgressJournalError(
-                f"source index {source_index} progress no longer names the current receipt"
-            )
-        if len(verification.represented) != record["represented_count"]:
-            raise MineProgressJournalError(f"source index {source_index} represented count changed")
     return len(records)
 
 
@@ -2323,6 +2444,9 @@ def _mine_impl(
                 manifest_items=manifest_items,
                 collection=collection,
                 closets_col=closets_col,
+                wing=wing,
+                rooms=rooms,
+                agent=agent,
             )
             if verified_against_palace != verified_prefix:
                 raise MineProgressJournalError(
@@ -2364,8 +2488,21 @@ def _mine_impl(
                 # capture the last-attempted file via last_file below.
                 last_file = filepath.name
                 raise
+            except LegacyReceiptUnreadableError:
+                # Fail closed for this source only. The progress journal cannot skip an
+                # index, so a progress-journaled run still stops here.
+                if progress is not None:
+                    raise
+                print(
+                    f"  ! [{display_index:4}/{len(files)}] source-index:{source_index} "
+                    "legacy-receipt-unreadable (source not mined; fails closed)"
+                )
+                continue
             files_processed += 1
             last_file = filepath.name
+            _report_if_legacy_unreadable(
+                receipt_store, filepath, display_index, len(files), source_index
+            )
             if not dry_run and progress is not None:
                 receipt, verification = _verify_manifest_source_receipt(
                     receipt_store=receipt_store,
@@ -2419,6 +2556,8 @@ def _mine_impl(
         print(f"  Files processed: {files_processed - files_skipped}")
         print(f"  Files skipped (already filed): {files_skipped}")
         print(f"  Drawers filed: {total_drawers}")
+        for line in legacy_unreadable_report_lines(receipt_store):
+            print(line)
         print("\n  By room:")
         for room, count in sorted(room_counts.items(), key=lambda x: x[1], reverse=True):
             print(f"    {room:20} {count} files")

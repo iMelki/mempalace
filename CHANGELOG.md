@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased — Palace identity v2 (lock key format changed: rollout note)
+
+- `mine_palace_lock` yields the `PalaceIdentity` it locked; `managed_write_scope` and
+  the offline writers (repair, compress) bind and open exactly that identity.
+- ChromaDB's path-keyed system is checked against the directory identity it was opened
+  for; a foreign or replaced system is refused or evicted and verified before a client
+  is built.
+- A directory with no inode (some FAT mounts) is refused for client lookup, reopen and
+  writes instead of being keyed on its path text.
+- **Rollout:** the palace lock sentinel is now named from the directory's file identity
+  `(st_dev, st_ino)`, not from path text. An old-format writer and a new-format writer do
+  NOT contend on the same sentinel. Do not run old and new writers at the same time
+  during rollout: stop every old writer (miner, MCP server, hooks, offline tools) first.
+- A raw `chromadb.PersistentClient` opened outside the backend is a foreign system:
+  opening the same directory through `ChromaBackend` is refused while it is open. Use
+  `ChromaBackend.make_client` or close the raw client first.
+
+## 2026-10-13 — Count fact-checker edit distance instead of wall-clock time
+
+- Replace the 0.2-second bound on zero-mention entity confusion with a call count.
+- Add a registry-size ratio check that rejects pairwise work and uses no clock.
+- Record the temporary pairwise break and the restored pass in `.gate-evidence.json`.
+
+## 2026-10-12 — Preserve coverage after snapshot interruption tests (PR #77)
+
+- Restore the borrowed trace observer after lease interruption tests and probe modes.
+- Add six regression cases and an attributed break/restore proof for later source visibility.
+- Keep coverage source selection, exclusions, thresholds and production lease code unchanged.
+- Document the measured coverage loss and inherit the trace-custody testing rule.
+
+## 2026-10-09 — Retain exact snapshot lease releases (#67 / memsys#466)
+
+- Publish PID/process-start/boot identity using the existing PR72 companion contract.
+- Cover catchable acquisition interrupts and workload exits with exact owned release.
+- Rename Windows lease objects under a no-write/no-delete-sharing native handle,
+  with no-replace destination and identity readback. Retain release/prepared evidence.
+- Qualify forced non-unwinding exits against the actual shared stale reader.
+- Source qualification only; CTO merge, coordinated reader/recovery installation
+  and natural scheduled-run proof remain pending.
+
 All notable changes to [MemPalace](https://github.com/MemPalace/mempalace) are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
@@ -8,7 +48,80 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [3.3.5] — unreleased
 
+### Fixed
+
+- **PR 79 third-review snapshot findings.** Share isolation checks across weekly,
+  deferred nightly and receipt readback before SQLite or hash reads. Publish
+  deferred receipts by exclusive temporary file and replacement. Reject backup
+  roots inside live storage before any failure write, retain identity-bound
+  invalidation when a weekly sidecar cannot be replaced, and isolate all sibling
+  parser exceptions so a malformed sibling cannot hide a good copy.
+
+- **PR 79 second-review snapshot findings.** Isolate malformed or redirected
+  siblings during newest-copy selection and save scan/precondition failures,
+  using the safe backup root if no generation can receive an error sidecar.
+  Reject every multiply linked snapshot file, check unresolved receipt paths
+  before reading, and explicitly request ASCII weekly JSON for console output.
+
+- **PR 79 snapshot review findings.** Both receipt CLI entrypoints report failed
+  weekly proof as exit 2 and missing/stale proof as warning exit 3. Accept writer
+  backup roots while refusing links inside generations; use the production full
+  checker for integrity tests and evidence. Retire the unused helper, preserve
+  corruption diagnostics near deadlines, and make generation fixtures independent
+  of the producer clock.
+
+### Added
+
+- **Split snapshot verification into nightly structural and weekly full checks.**
+  Nightly copy verification uses `quick_check` plus page/freelist/schema comparison.
+  A separately bounded, copy-only full check writes an identity-bound weekly
+  receipt; readback reports missing or stale weekly proof explicitly.
+
+- **Record snapshot timeout diagnosis and real SQLite corruption checks
+  (maintainer's private tracker).** Document the last
+  15 retained runs and production-size copied-database measurements. Reject the
+  larger-cache proposal after the original helper completed slightly faster.
+  Add read-only, missing-index and FTS5 characterization checks; no runtime
+  behavior, verification policy or budget changes are proposed.
+
 ### Changed
+
+- **Make the palace drawer-count audit read the right database (PR #83).**
+  `scripts/Get-PalaceDrawerCounts.ps1` opens `chroma.sqlite3` through an escaped
+  file URI, so `#`, `%` or `?` in the palace path no longer truncate the filename
+  or create a sibling database. It parses the query result without
+  `ConvertFrom-Json -AsHashtable`, so Windows PowerShell 5.1 works (no PowerShell 7
+  requirement), and it warns when the database exists but cannot be queried instead
+  of silently reporting every wing as 0.
+
+- **Recover later mines after a follow-up rewrite crashes at preparation (#75, PR #78).**
+  Recheck the saved receipt pin and original committed preparation even while a
+  new rewrite is pending. Retain that original evidence across recovery advances;
+  unrelated heads without a committed ancestor still fail closed.
+
+- **Keep saved refresh recovery resumable across later mines (#75, PR #78).**
+  Revalidate the saved receipt and original prepared ancestor on the current
+  head's chain, append recovery advances without changing earlier events, and
+  refresh restored source bytes even when their timestamp matches the old plan.
+
+- **Recover completed-prefix refreshes after an intervening journal-less mine (#75).**
+  Verify the pending refresh's committed ancestor and the current descendant's
+  exact outputs before advancing the sidecar. Restore the resume configuration
+  when needed, retain unrelated-head refusals, and use the writer's normcased
+  canonical source lock for snapshots.
+
+- **Resume fixture snapshot readers release their native client ownership (#71).**
+  Close readers after successful and failed reads so existing Chroma view recovery
+  can replace the shared system; a deliberate retained-reader probe proves this can fail.
+
+- **Completed-prefix sources now refresh without blocking later sources
+  ([#69](https://github.com/iMelki/mempalace/issues/69), MemSys #857).** Preserve
+  immutable plan/progress and journal a changed snapshot, then verify its new
+  managed successor receipt before continuing. Recover committed pending
+  refreshes without replaying writes. Receipt conflicts retain their refusal
+  and report the safe stage, cause class and OS error codes. Old pinned
+  generations still require reviewed migration or replanning; no live mine
+  or runtime installation was performed.
 
 - **Snapshot leases now refuse a pre-existing MemSys maintenance marker
   (#67).** The child acquires the marker with exclusive creation, including
@@ -18,15 +131,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   completed exact-object release proof.
 
 - **Managed purge Prefer HOLD: ids + metadata `where`, not document regex
-  (memsys#677).** `_delete_filters_for_validated_row` no longer attaches
-  `where_document` `$regex` on the remine/managed-write delete hot path —
-  including legacy/missing or stale content-hash rows. Everyday deletes stay
-  Arm-B shaped (`collection.delete(ids=..., where=...)`). Bench on
+  (memsys#677).** `_delete_filter_for_validated_row` never attaches
+  `where_document` `$regex` on the remine/managed-write delete hot path.
+  Everyday deletes stay Arm-B shaped (`collection.delete(ids=..., where=...)`),
+  pinned by ownership plus content-hash or `chunk_index`/`filed_at` metadata.
+  Rows the store cannot pin (no version metadata, or a stale content hash) are
+  held and skipped rather than deleted. Bench on
   `bench/issue-57-three-arm-delete` showed regex arms ~2.6–3× slower than
-  ids/ids+where at N=10k. No new rare/opt-in regex API (none existed). Pre-delete
-  exact row re-read under exclusive managed-write scope plus stamped ownership /
-  content-hash metadata remain the binding. Empty rows without a matching stamped
-  hash still fail closed.
+  ids/ids+where at N=10k. No new rare/opt-in regex API (none existed). Empty
+  rows without a matching stamped hash still fail closed.
 
 - Normalize the upstream workflow line endings to the existing LF attributes, eliminating persistent clean-checkout drift without changing workflow behavior (#48).
 
@@ -38,6 +151,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   are unchanged.
 
 ### Added
+
+- **Native backend worker/permit observations (#73), source candidate.** The
+  authenticated memory-only `/__memsys/work-state` route observes the exact
+  native gate, with opaque app/attempt generations, bounded lifecycle records
+  and conservative unknown/null accounting. An abandoned caller is not reported
+  as a finished worker. Existing cancellation and permit ownership are retained;
+  this is not semantic readiness, installed adoption or runtime recovery proof.
+  Final source qualification passed all 83 tests across the complete backend-call,
+  HTTP and dispatch modules, plus Ruff check/format-check and the actual
+  admission-checkpoint red/restored proof. One inherited Starlette TestClient
+  deprecation warning remains. Exact d4 source passed independent review and
+  ordinary publication (2,154 passed / nine skipped / 106 deselected), but draft
+  PR #74 is not merge-ready: all three hosted platforms expose six AnyIO 4.15.1
+  fixture-portability failures. The test-only remedy replaces instance mutation
+  with a delegating fixture and observes both legitimate wake-up borrower counts,
+  retaining impossible-accounting negatives. Corrected local focused qualification
+  passed all 85 tests with zero failures/skips/deselections and Ruff check/format.
+  That AnyIO 4.13 profile is not hosted 4.15.1 acceptance. Corrective publication,
+  hosted acceptance, human review and CTO landing remain pending. Production
+  gate behavior, dependencies, coverage and deadlines are unchanged; no live
+  adoption is claimed.
 
 - **Bounded conversation chunks retain their parent question and stable identity
   (#49).** ChatGPT exports now have an additive per-conversation/per-turn path

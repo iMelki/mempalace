@@ -9,6 +9,8 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -99,6 +101,21 @@ def isolated_lock_dir(tmp_path_factory, monkeypatch):
     return home
 
 
+@pytest.fixture(autouse=True)
+def isolated_maintenance_identity(monkeypatch):
+    """Keep routine snapshot tests independent of native process/CIM probes."""
+    monkeypatch.setattr(
+        backup_snapshot,
+        "maintenance_owner_identity",
+        lambda: {
+            "leaseSchemaVersion": 1,
+            "ownerPid": os.getpid(),
+            "ownerProcessStartedAtUtc": "2026-10-09T00:00:00.0000001Z",
+            "bootId": "2026-10-08T00:00:00.0000000Z",
+        },
+    )
+
+
 # --------------------------------------------------------------------------
 # Clean-client lease
 # --------------------------------------------------------------------------
@@ -110,22 +127,27 @@ def test_lease_raises_the_shared_maintenance_marker_and_lowers_it(palace, tmp_pa
         assert marker.exists()
         assert re.fullmatch(
             rb"mempalace backup-snapshot lease \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ pid=\d+\r\n",
-            marker.read_bytes(),
+            marker.read_bytes().splitlines(keepends=True)[0],
         )
         assert lease["palaceLockHeld"] is True
         assert lease["maintenanceMarkerRaisedByLease"] is True
     assert not marker.exists()
 
 
-def test_marker_bytes_match_the_canonical_windows_recovery_consumer(palace, tmp_path):
-    """Evaluate only the actual PowerShell function AST, never its recovery main."""
+def test_marker_header_matches_the_historical_windows_recovery_consumer(palace, tmp_path):
+    """Header compatibility only; augmented markers require PR1736 generic recovery."""
 
+    supplied_root = os.environ.get("MEMSYS_AGENT_SETTINGS_ROOT")
     consumer = (
-        Path(__file__).resolve().parents[4]
+        Path(supplied_root) / "shared/tools/Invoke-MemSysMaintenanceMarkerRecovery.ps1"
+        if supplied_root
+        else Path(__file__).resolve().parents[4]
         / "agent-settings/shared/tools/Invoke-MemSysMaintenanceMarkerRecovery.ps1"
     )
     powershell = shutil.which("pwsh")
     if not consumer.is_file() or powershell is None:
+        if supplied_root:
+            pytest.fail("explicit canonical recovery consumer or pwsh is unavailable")
         pytest.skip("canonical MemSys recovery consumer and pwsh are not installed")
 
     script = """
@@ -148,7 +170,7 @@ def test_marker_bytes_match_the_canonical_windows_recovery_consumer(palace, tmp_
         payload = marker.read_bytes()
         match = re.fullmatch(
             rb"mempalace backup-snapshot lease (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) pid=(\d+)\r\n",
-            payload,
+            payload.splitlines(keepends=True)[0],
         )
         assert match is not None
         result = subprocess.run(
@@ -164,12 +186,12 @@ def test_marker_bytes_match_the_canonical_windows_recovery_consumer(palace, tmp_
             ],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=60,
             check=True,
         )
         expected = base64.b64decode(result.stdout.strip())
-        assert payload == expected
-        assert payload.replace(b"\r\n", b"\n") != expected
+        assert payload.splitlines(keepends=True)[0] == expected
+        assert payload.splitlines(keepends=True)[0].replace(b"\r\n", b"\n") != expected
 
 
 def test_lease_blocks_and_preserves_a_pre_existing_maintenance_marker(palace, tmp_path):
@@ -227,7 +249,10 @@ def test_windows_pre_link_prepared_object_cannot_be_replaced_or_rewritten(
     monkeypatch.setattr(backup_snapshot.os, "link", attempt_foreign_replacement)
     with clean_client_lease(palace, maintenance_marker=marker):
         assert attempted == ["rename-blocked", "write-blocked"]
-        assert re.fullmatch(rb"mempalace backup-snapshot lease .* pid=\d+\r\n", marker.read_bytes())
+        assert re.fullmatch(
+            rb"mempalace backup-snapshot lease .* pid=\d+\r\n",
+            marker.read_bytes().splitlines(keepends=True)[0],
+        )
     assert not marker.exists()
 
 
@@ -291,7 +316,7 @@ def test_lease_preserves_foreign_prepared_file_and_removes_own_marker(
     palace, tmp_path, monkeypatch
 ):
     marker = tmp_path / "MemSys" / ".maintenance"
-    real_unlink_owned = backup_snapshot._unlink_owned_marker
+    real_unlink_owned = backup_snapshot._retain_owned_marker
     replaced = False
 
     def inject_replacement(path, identity, **kwargs):
@@ -303,7 +328,7 @@ def test_lease_preserves_foreign_prepared_file_and_removes_own_marker(
             path.write_text("foreign prepared file", encoding="utf-8")
         return real_unlink_owned(path, identity, **kwargs)
 
-    monkeypatch.setattr(backup_snapshot, "_unlink_owned_marker", inject_replacement)
+    monkeypatch.setattr(backup_snapshot, "_retain_owned_marker", inject_replacement)
     with pytest.raises(PalaceSnapshotError, match="ownership changed"):
         with clean_client_lease(palace, maintenance_marker=marker):
             pytest.fail("a foreign prepared file must not be removed")
@@ -319,7 +344,7 @@ def test_lease_recovers_or_preserves_complete_marker_after_post_link_error(
 ):
     marker = tmp_path / "MemSys" / ".maintenance"
     real_link = os.link
-    real_unlink = Path.unlink
+    real_release = backup_snapshot.rename_owned_marker
 
     def link_then_fail(source, target, *args, **kwargs):
         real_link(source, target, *args, **kwargs)
@@ -328,15 +353,23 @@ def test_lease_recovers_or_preserves_complete_marker_after_post_link_error(
     def deny_marker_release(path, *args, **kwargs):
         if release_denied and path == marker:
             raise OSError("injected release failure")
-        return real_unlink(path, *args, **kwargs)
+        return real_release(path, *args, **kwargs)
 
     monkeypatch.setattr(backup_snapshot.os, "link", link_then_fail)
-    monkeypatch.setattr(Path, "unlink", deny_marker_release)
-    with pytest.raises(PalaceSnapshotError, match="maintenance marker cannot be raised"):
+    monkeypatch.setattr(backup_snapshot, "rename_owned_marker", deny_marker_release)
+    message = "maintenance marker release failed" if release_denied else "marker cannot be raised"
+    with pytest.raises(PalaceSnapshotError, match=message) as caught:
         with clean_client_lease(palace, maintenance_marker=marker):
             pytest.fail("a failed publication cannot grant the lease")
     if release_denied:
-        assert re.fullmatch(rb"mempalace backup-snapshot lease .* pid=\d+\r\n", marker.read_bytes())
+        assert isinstance(caught.value.__cause__, OSError)
+        assert str(caught.value.__cause__) == "injected release failure"
+        assert b"ownerProcessStartedAtUtc=" in marker.read_bytes()
+        assert b"bootId=" in marker.read_bytes()
+        assert re.fullmatch(
+            rb"mempalace backup-snapshot lease .* pid=\d+\r\n",
+            marker.read_bytes().splitlines(keepends=True)[0],
+        )
     else:
         assert not marker.exists()
 
@@ -379,7 +412,8 @@ def test_snapshot_stages_catalog_segments_and_metadata(palace, tmp_path):
     assert receipt["snapshotConsistencyProven"] is True
     assert receipt["contentIdentityProven"] is True
     assert receipt["leaseProven"] is True
-    assert receipt["sqliteSnapshot"]["integrityCheck"] == "ok"
+    assert receipt["sqliteSnapshot"]["integrityCheck"] == "deferred-weekly"
+    assert receipt["sqliteSnapshot"]["quickCheck"] == "ok"
     assert receipt["sqliteSnapshot"]["method"] == "sqlite-online-backup"
 
     assert (staged / "chroma.sqlite3").is_file()
@@ -564,7 +598,7 @@ def test_defer_verification_copies_without_running_integrity_check_or_hashing(
     hash_calls = []
     monkeypatch.setattr(
         backup_snapshot,
-        "_sqlite_integrity_check",
+        "_sqlite_quick_check",
         lambda *a, **k: integrity_calls.append(1) or "ok",
     )
     monkeypatch.setattr(
@@ -615,7 +649,8 @@ def test_verify_staged_snapshot_proves_a_previously_unverified_generation(palace
     assert final_receipt["leaseProven"] is True
     assert final_receipt["snapshotConsistencyProven"] is True
     assert final_receipt["contentIdentityProven"] is True
-    assert final_receipt["sqliteSnapshot"]["integrityCheck"] == "ok"
+    assert final_receipt["sqliteSnapshot"]["integrityCheck"] == "deferred-weekly"
+    assert final_receipt["sqliteSnapshot"]["quickCheck"] == "ok"
     assert final_receipt["contentIdentity"]["fileCount"] > 0
     assert final_receipt["verification"]["status"] == "complete"
 
@@ -644,9 +679,9 @@ def test_verify_staged_snapshot_reports_a_failed_integrity_check_without_silentl
 
     monkeypatch.setattr(
         backup_snapshot,
-        "_sqlite_integrity_check",
+        "_sqlite_quick_check",
         lambda *a, **k: (_ for _ in ()).throw(
-            PalaceSnapshotError("snapshot SQLite integrity check did not return ok: corrupt")
+            PalaceSnapshotError("snapshot SQLite quick check did not return ok: corrupt")
         ),
     )
 
@@ -717,3 +752,155 @@ def test_snapshot_never_mutates_the_source_palace(palace, tmp_path):
         if path.is_file()
     }
     assert before == after
+
+
+# --------------------------------------------------------------------------
+# Overlapped file copies
+# --------------------------------------------------------------------------
+
+
+def _add_many_files(root: Path, count: int) -> None:
+    segment = root / SEGMENT_ID
+    nested = segment / "nested"
+    nested.mkdir()
+    for index in range(count):
+        (segment / f"file-{index:03}.bin").write_bytes(bytes([index % 251]) * (index + 1))
+        (nested / f"n-{index:03}.bin").write_bytes(b"n" * (index + 2))
+
+
+def _staged_files(receipt: dict) -> dict[str, str]:
+    return {entry["relativePath"]: entry["sha256"] for entry in receipt["contentIdentity"]["files"]}
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, backup_snapshot.DEFAULT_COPY_WORKERS),
+        ("", backup_snapshot.DEFAULT_COPY_WORKERS),
+        ("not-a-number", backup_snapshot.DEFAULT_COPY_WORKERS),
+        ("1", 1),
+        ("0", 1),
+        ("-3", 1),
+        ("4", 4),
+        ("999", backup_snapshot.MAX_COPY_WORKERS),
+    ],
+)
+def test_copy_workers_setting_is_clamped_and_defaults_safely(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv(backup_snapshot.COPY_WORKERS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(backup_snapshot.COPY_WORKERS_ENV, raw)
+    assert backup_snapshot._copy_workers() == expected
+
+
+def test_overlapped_and_serial_copies_stage_identical_trees(palace, tmp_path, monkeypatch):
+    _add_many_files(palace, 60)
+
+    monkeypatch.setenv(backup_snapshot.COPY_WORKERS_ENV, "1")
+    serial = stage_palace_snapshot(palace, tmp_path / "serial", use_maintenance_marker=False)
+    monkeypatch.setenv(backup_snapshot.COPY_WORKERS_ENV, "8")
+    pooled = stage_palace_snapshot(palace, tmp_path / "pooled", use_maintenance_marker=False)
+
+    assert pooled["stagedEntries"] == serial["stagedEntries"]
+    assert _staged_files(pooled) == _staged_files(serial)
+    segment_entry = next(e for e in pooled["stagedEntries"] if e["relativePath"] == SEGMENT_ID)
+    assert segment_entry["fileCount"] == 3 + 2 * 60
+    assert segment_entry["bytes"] > 0
+    # Every entry's counts match what actually landed in the staged tree.
+    staged_root = Path(pooled["stagedRoot"])
+    for entry in pooled["stagedEntries"]:
+        staged = staged_root / entry["relativePath"]
+        files = [p for p in staged.rglob("*") if p.is_file()] if staged.is_dir() else [staged]
+        assert entry["fileCount"] == len(files), entry["relativePath"]
+        assert entry["bytes"] == sum(p.stat().st_size for p in files), entry["relativePath"]
+
+
+def test_file_copies_really_overlap_when_workers_are_configured(palace, tmp_path, monkeypatch):
+    _add_many_files(palace, 10)
+    monkeypatch.setenv(backup_snapshot.COPY_WORKERS_ENV, "4")
+    barrier = threading.Barrier(4, timeout=10)
+    lock = threading.Lock()
+    waiting = [0]
+    real_copy2 = shutil.copy2
+
+    def copy2_after_meeting(source, destination, **kwargs):
+        with lock:
+            waiting[0] += 1
+            joins = waiting[0] <= 4
+        if joins:
+            # Only passes when four copies are in flight at the same time.
+            barrier.wait()
+        return real_copy2(source, destination, **kwargs)
+
+    monkeypatch.setattr(backup_snapshot.shutil, "copy2", copy2_after_meeting)
+    receipt = stage_palace_snapshot(palace, tmp_path / "staging", use_maintenance_marker=False)
+    assert receipt["status"] == "complete"
+
+
+def test_a_failing_file_copy_aborts_the_snapshot_and_releases_the_lock(
+    palace, tmp_path, monkeypatch
+):
+    _add_many_files(palace, 20)
+    monkeypatch.setenv(backup_snapshot.COPY_WORKERS_ENV, "4")
+    real_copy2 = shutil.copy2
+
+    def copy2_failing_once(source, destination, **kwargs):
+        if Path(source).name == "n-007.bin":
+            raise OSError("simulated read failure")
+        return real_copy2(source, destination, **kwargs)
+
+    monkeypatch.setattr(backup_snapshot.shutil, "copy2", copy2_failing_once)
+    with pytest.raises(OSError, match="simulated read failure"):
+        stage_palace_snapshot(palace, tmp_path / "staging", use_maintenance_marker=False)
+
+    # The lease was released: a writer can take the palace lock again.
+    with mine_palace_lock(str(palace.resolve())):
+        pass
+
+
+def test_the_first_copy_failure_cancels_the_copies_not_yet_started(tmp_path, monkeypatch):
+    pairs = []
+    for index in range(40):
+        source = tmp_path / f"src-{index:02d}.bin"
+        source.write_bytes(b"x")
+        pairs.append((source, tmp_path / f"dst-{index:02d}.bin"))
+    started: list[str] = []
+    lock = threading.Lock()
+
+    def copy2_failing_first(source, destination, **kwargs):
+        with lock:
+            started.append(Path(source).name)
+        if Path(source).name == "src-00.bin":
+            raise OSError("simulated read failure")
+        time.sleep(0.05)
+        return shutil.copyfile(source, destination)
+
+    monkeypatch.setattr(backup_snapshot.shutil, "copy2", copy2_failing_first)
+    with pytest.raises(OSError, match="simulated read failure"):
+        backup_snapshot._copy_planned_files(pairs, workers=2)
+
+    # Without cancelling, two workers would go on to copy all 40 files.
+    assert len(started) < len(pairs) // 2
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks unavailable")
+def test_a_link_inside_a_segment_is_refused_before_any_file_is_copied(
+    palace, tmp_path, monkeypatch
+):
+    target = tmp_path / "outside.bin"
+    target.write_bytes(b"outside")
+    try:
+        (palace / SEGMENT_ID / "linked.bin").symlink_to(target)
+    except OSError:
+        pytest.skip("cannot create symlinks here")
+    copied: list[Path] = []
+    real_copy2 = shutil.copy2
+
+    def counting_copy2(source, destination, **kwargs):
+        copied.append(Path(source))
+        return real_copy2(source, destination, **kwargs)
+
+    monkeypatch.setattr(backup_snapshot.shutil, "copy2", counting_copy2)
+    with pytest.raises(PalaceSnapshotError, match="refusing to copy a reparse point"):
+        stage_palace_snapshot(palace, tmp_path / "staging", use_maintenance_marker=False)
+    assert copied == []
