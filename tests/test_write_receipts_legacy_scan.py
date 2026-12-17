@@ -212,12 +212,10 @@ def test_blocking_legacy_file_is_bounded_and_fails_closed_for_that_source(tmp_pa
     flagged = store.legacy_unreadable_sources[identity]
     assert flagged["status"] == _STATUS
     assert flagged["reason"] == "read-timeout"
-    markers = list(store.events_dir.rglob(f"*-{_STATUS}.json"))
-    assert len(markers) == 1
-    marker = json.loads(markers[0].read_text(encoding="utf-8"))
-    assert marker["status"] == _STATUS
-    assert marker["source_identity"] == identity
-    # The marker is a journal record, never mistaken for a COMPLETE event.
+    assert flagged["source_identity"] == identity
+    # The flag is kept in memory only: no diagnostic write on the journal whose read
+    # just timed out (that write could block too), and nothing that reads as COMPLETE.
+    assert not list(store.events_dir.rglob(f"*-{_STATUS}.json"))
     assert not list(store.events_dir.rglob(f"*-{_STATUS}-complete.json"))
 
 
@@ -240,17 +238,32 @@ def test_unreadable_legacy_file_makes_a_source_not_complete_not_complete_from_a_
     assert index.read_bytes() == before  # and the index is never repaired from a partial set
 
 
-def test_journal_marker_is_idempotent_across_scans_and_stores(tmp_path, blocking):
+def test_timeout_flag_never_writes_to_the_journal_across_scans_and_stores(
+    tmp_path, blocking, monkeypatch
+):
     store, _ = _store(tmp_path)
     hang = _hang_file(store)
     blocking(hang)
     identity = store.source_identity("logical://unrelated")
+    writes = []
+    real_write = write_receipts_module._atomic_write_json
+
+    def record_write(path, *args, **kwargs):
+        writes.append(Path(path))
+        return real_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(write_receipts_module, "_atomic_write_json", record_write)
 
     store._scan_complete_events(identity)
     store._scan_complete_events(identity)
-    ReceiptStore(store.palace_path)._scan_complete_events(identity)
+    reopened = ReceiptStore(store.palace_path)
+    reopened._scan_complete_events(identity)
+    assert reopened.find_current_read_only(identity) is None
 
-    assert len(list(store.events_dir.rglob(f"*-{_STATUS}.json"))) == 1
+    assert writes == []  # the timeout path performs no filesystem write at all
+    assert not list(store.events_dir.rglob(f"*-{_STATUS}.json"))
+    assert store.legacy_unreadable_sources[identity]["status"] == _STATUS
+    assert reopened.legacy_unreadable_sources[identity]["status"] == _STATUS
 
 
 def test_blocked_reader_threads_are_bounded(tmp_path, blocking, monkeypatch):

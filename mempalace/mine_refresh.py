@@ -139,7 +139,7 @@ class PrefixRefreshJournal:
             record,
             immutable=True,
             durable=True,
-            durability_anchor=self.root.parent,
+            durability_anchor=self.root,
         )
         self._accept(record)
 

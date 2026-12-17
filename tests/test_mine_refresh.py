@@ -508,3 +508,21 @@ def test_receipt_conflict_names_exact_safe_stage_and_cause(tmp_path, damage, sta
     assert (
         store.find_current(complete["source"]["identity"])["receipt_id"] == complete["receipt_id"]
     )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory modes")
+def test_refresh_keeps_the_progress_directory_mode(tmp_path, monkeypatch):
+    # The refresh journal is private, but the operator's progress directory (here group
+    # shared) is the parent of that sidecar, not part of it: its mode must not change.
+    fixture = _interrupted(tmp_path, monkeypatch)
+    project, palace, plan, progress = fixture
+    progress.parent.chmod(0o775)
+    source = project / "a.md"
+    source.write_text(source.read_text().replace("Original", "Modified"), encoding="utf-8")
+
+    _resume(fixture)
+
+    refresh_dir = Path(str(progress) + ".refresh")
+    assert list(refresh_dir.glob("*.json"))  # the refresh really published events
+    assert progress.parent.stat().st_mode & 0o777 == 0o775
+    assert refresh_dir.stat().st_mode & 0o777 == 0o700
