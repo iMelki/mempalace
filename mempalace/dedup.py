@@ -985,13 +985,15 @@ def apply_same_filename_dedup(
     matching dedup_palace()'s and show_stats()'s existing contract.
     """
     started = time.monotonic()
-    palace_path = palace_path or _get_palace_path()
+    # Live: the PalaceIdentity the write lock holds; the collection is opened on it.
+    target = palace_path or _get_palace_path()
+    palace_path = getattr(target, "path", target)
 
     print(f"\n{'=' * 55}")
     print("  MemPalace Same-Filename Cross-Source Dedup")
     print(f"{'=' * 55}")
 
-    col = ChromaBackend().get_collection(palace_path, COLLECTION_NAME)
+    col = ChromaBackend().get_collection(target, COLLECTION_NAME)
 
     print(f"  Palace: {_printable(str(palace_path))}")
     print(f"  Drawers: {col.count():,}")
@@ -1225,13 +1227,15 @@ def dedup_palace(
     metrics (iMelki/mempalace#32). Returns the metrics dict it also prints.
     """
     started = time.monotonic()
-    palace_path = palace_path or _get_palace_path()
+    # Live: the PalaceIdentity the write lock holds; the collection is opened on it.
+    target = palace_path or _get_palace_path()
+    palace_path = getattr(target, "path", target)
 
     print(f"\n{'=' * 55}")
     print("  MemPalace Deduplicator")
     print(f"{'=' * 55}")
 
-    col = ChromaBackend().get_collection(palace_path, COLLECTION_NAME)
+    col = ChromaBackend().get_collection(target, COLLECTION_NAME)
 
     print(f"  Palace: {palace_path}")
     print(f"  Drawers: {col.count():,}")

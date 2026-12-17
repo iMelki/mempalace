@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from mempalace import repair
+from mempalace.palace_identity import PalaceIdentity
 
 
 # ── _get_palace_path ──────────────────────────────────────────────────
@@ -245,8 +246,15 @@ def test_rebuild_index_success(mock_backend_cls, mock_shutil, tmp_path):
     assert "chroma.sqlite3" in str(mock_shutil.copy2.call_args)
 
     # Verify: deleted and recreated (cosine is the backend default)
-    mock_backend.delete_collection.assert_called_once_with(str(tmp_path), "mempalace_drawers")
-    mock_backend.create_collection.assert_called_once_with(str(tmp_path), "mempalace_drawers")
+    # Deleted and recreated on the identity the write lock holds, not on the path again.
+    (deleted_on, deleted_name), _ = mock_backend.delete_collection.call_args
+    (created_on, created_name), _ = mock_backend.create_collection.call_args
+    mock_backend.delete_collection.assert_called_once()
+    mock_backend.create_collection.assert_called_once()
+    assert isinstance(deleted_on, PalaceIdentity)
+    assert deleted_on.path == os.path.realpath(tmp_path)
+    assert created_on is deleted_on
+    assert deleted_name == created_name == "mempalace_drawers"
 
     # Verify: used upsert not add
     mock_new_col.upsert.assert_called_once()
@@ -611,12 +619,14 @@ def test_repair_sqlite_replay_rebuilds_from_snapshot(
     assert result["backup"] is not None
     assert os.path.isfile(result["backup"])
     mock_close_handles.assert_called_once_with(os.path.abspath(palace))
-    mock_backend.delete_collection.assert_called_once_with(
-        os.path.abspath(palace), "mempalace_drawers"
-    )
-    mock_backend.create_collection.assert_called_once_with(
-        os.path.abspath(palace), "mempalace_drawers"
-    )
+    (deleted_on, deleted_name), _ = mock_backend.delete_collection.call_args
+    (created_on, created_name), _ = mock_backend.create_collection.call_args
+    mock_backend.delete_collection.assert_called_once()
+    mock_backend.create_collection.assert_called_once()
+    assert isinstance(deleted_on, PalaceIdentity)
+    assert deleted_on.path == os.path.realpath(palace)
+    assert created_on is deleted_on
+    assert deleted_name == created_name == "mempalace_drawers"
     assert mock_new_col.upsert.call_count == 2
     first_call = mock_new_col.upsert.call_args_list[0].kwargs
     assert first_call["ids"] == ["drawer-1"]

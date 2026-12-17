@@ -653,6 +653,12 @@ def writes_under_palace_lock(operation: str, default_palace_path=None):
     ``dry_run`` is read from the call's arguments (default ``True`` when the function has
     no such parameter default). Dry runs never take the lock. ``default_palace_path`` is
     called when the caller passes no ``palace_path``.
+
+    A live call receives, as ``palace_path``, the :class:`PalaceIdentity` the lock was
+    taken on, not the path it was given: a symlink retargeted after the lock must not
+    send the writer's own opens to another palace. The writer opens Chroma with that
+    identity and verifies it before any path-based mutation. Dry runs get the path as
+    passed.
     """
     import functools
     import inspect
@@ -669,8 +675,10 @@ def writes_under_palace_lock(operation: str, default_palace_path=None):
             palace_path = bound.arguments.get("palace_path")
             if not palace_path and default_palace_path is not None:
                 palace_path = default_palace_path()
-            with exclusive_palace_writer(palace_path, operation=operation):
-                return func(*args, **kwargs)
+            with exclusive_palace_writer(palace_path, operation=operation) as identity:
+                if identity is not None:
+                    bound.arguments["palace_path"] = identity
+                return func(*bound.args, **bound.kwargs)
 
         return wrapper
 
