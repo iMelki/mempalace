@@ -17,6 +17,21 @@
   opening the same directory through `ChromaBackend` is refused while it is open. Use
   `ChromaBackend.make_client` or close the raw client first.
 
+## Unreleased — PR #103 review follow-ups
+
+- Purge state (record, progress, hold, markers) is published through the durable path and
+  its proof is required before a delete; zero progress is written before the plan, and a
+  row counts as attempted only once its progress record is written.
+- A legacy receipt read timeout is flagged in memory only; no journal write on that path.
+- `mempalace mine` reports sources skipped for an unreadable legacy receipt as not mined
+  and exits `3` (partial run).
+- The refresh journal no longer changes the progress directory's mode.
+- A Chroma close whose `stop()` fails refuses the path until restart; MCP gives back its
+  cached client before reopening a replacement directory, and `reconnect` closes it.
+- dedup, repair max-seq-id, prune, replay and rebuild act on the `PalaceIdentity` their
+  write lock holds, and verify it before path-based mutations.
+- Windows test runs no longer need `pwsh` unless the native identity smoke tests run.
+
 ## 2026-10-13 — Count fact-checker edit distance instead of wall-clock time
 
 - Replace the 0.2-second bound on zero-mention entity confusion with a call count.
