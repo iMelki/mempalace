@@ -701,3 +701,63 @@ def test_compress_refuses_to_write_closets_when_the_directory_is_replaced_after_
         cmd_compress(args)
 
     assert created == [] and upserted == []  # nothing was written into the other palace
+
+
+def test_a_failed_last_close_poisons_the_path_although_the_registry_is_empty(
+    backends, tmp_path, monkeypatch
+):
+    # ChromaDB removes the registry entry before stop() on the last close. A stop() that
+    # fails there must not leave the path looking free for the next open.
+    palace = tmp_path / "palace"
+    backend = backends()
+    backend.get_collection(str(palace), "drawers", create=True)
+    path = _live_path(palace)
+    system = SharedSystemClient._identifier_to_system[path]
+    real_stop = system.stop
+
+    def failing_stop():
+        raise RuntimeError("teardown failed")
+
+    monkeypatch.setattr(system, "stop", failing_stop)
+    try:
+        with pytest.raises(RuntimeError, match="teardown failed"):
+            backend.close_palace(str(palace))
+        assert path not in SharedSystemClient._identifier_to_system  # registry looks free
+        assert chroma_module._POISONED_PATHS[path] == "RuntimeError"
+        built = []
+        real = chromadb.PersistentClient
+        monkeypatch.setattr(
+            chromadb, "PersistentClient", lambda **kw: built.append(kw) or real(**kw)
+        )
+        with pytest.raises(PalaceIdentityError, match="stays refused"):
+            backends().get_collection(str(palace), "drawers", create=True)
+        assert built == []
+    finally:
+        real_stop()
+
+
+def test_a_successful_last_close_forgets_the_path_record(backends, tmp_path):
+    palace = tmp_path / "palace"
+    backend = backends()
+    backend.get_collection(str(palace), "drawers", create=True)
+    path = _live_path(palace)
+    assert path in chroma_module._PATH_BOUND_KEYS
+
+    backend.close_palace(str(palace))
+
+    assert path not in SharedSystemClient._identifier_to_system
+    assert path not in chroma_module._PATH_BOUND_KEYS  # no stopped system kept alive
+    assert path not in chroma_module._POISONED_PATHS
+
+
+def test_closing_one_of_two_sharing_clients_keeps_the_path_record(backends, tmp_path):
+    palace = tmp_path / "palace"
+    first, second = backends(), backends()
+    first.get_collection(str(palace), "drawers", create=True)
+    second.get_collection(str(palace), "drawers", create=True)
+    path = _live_path(palace)
+
+    first.close_palace(str(palace))
+
+    assert path in SharedSystemClient._identifier_to_system
+    assert chroma_module._PATH_BOUND_KEYS[path][1] is SharedSystemClient._identifier_to_system[path]

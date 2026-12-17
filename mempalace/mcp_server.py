@@ -76,6 +76,7 @@ from .backends.chroma import (  # noqa: E402
     _vector_segment_id,
     hnsw_capacity_status,
 )
+from .palace_identity import PalaceIdentityError  # noqa: E402
 from .query_sanitizer import sanitize_query  # noqa: E402
 from .searcher import search_memories  # noqa: E402
 from .palace import MineAlreadyRunning, mine_palace_lock  # noqa: E402
@@ -653,8 +654,9 @@ def _get_client_locked():
     # collection, invalidate so we don't serve stale data.  Without this,
     # both stored and current values are 0 on the first call after deletion,
     # making inode_changed and mtime_changed both False.
+    superseded = None
     if not os.path.isfile(db_path) and _collection_cache is not None:
-        _client_cache = None
+        superseded, _client_cache = _client_cache, None
         _collection_cache = None
         _palace_db_inode = 0
         _palace_db_mtime = 0.0
@@ -671,11 +673,29 @@ def _get_client_locked():
         _refresh_vector_disabled_flag()
         if _vector_disabled:
             raise RuntimeError(_vector_disabled_reason or "HNSW capacity is not proven healthy")
-        _client_cache = ChromaBackend.make_client(_config.palace_path)
+        superseded = _client_cache if _client_cache is not None else superseded
+        try:
+            client = ChromaBackend.make_client(_config.palace_path)
+        except PalaceIdentityError:
+            if superseded is None:
+                raise
+            # A replacement directory took the palace path. The backend refuses to open it
+            # while a handle on the old directory's system is open, and the MCP cache owns
+            # one: give it back, then open once more. Any other owner still refuses.
+            _client_cache = None
+            _collection_cache = None
+            ChromaBackend._release_superseded_client(superseded)
+            superseded = None
+            client = ChromaBackend.make_client(_config.palace_path)
+        _client_cache = client
         _collection_cache = None
         _metadata_cache = None
         _metadata_cache_time = 0
         _record_palace_db_identity()
+        # Same directory: the new client already holds its own reference, so giving the
+        # replaced one back cannot stop the shared system under a caller.
+        if superseded is not client:
+            ChromaBackend._release_superseded_client(superseded)
     return _client_cache
 
 
@@ -1966,10 +1986,15 @@ def tool_reconnect():
         _vector_disabled, \
         _vector_disabled_reason, \
         _vector_disabled_code
-    _client_cache = None
-    _collection_cache = None
-    _palace_db_inode = 0
-    _palace_db_mtime = 0.0
+    with _collection_cache_lock:
+        # Give the cached client's reference back before reconnecting: dropping the
+        # pointer alone keeps the old system referenced, and a replacement directory at
+        # the same path is then refused for the rest of the process.
+        released, _client_cache = _client_cache, None
+        _collection_cache = None
+        _palace_db_inode = 0
+        _palace_db_mtime = 0.0
+        ChromaBackend._release_superseded_client(released)
     # Force probe re-run on next _get_client by clearing the flag now;
     # _refresh_vector_disabled_flag will re-set it if the divergence
     # still applies after the reconnect.

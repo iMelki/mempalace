@@ -8,6 +8,7 @@ via monkeypatch to avoid touching real data.
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -2081,3 +2082,74 @@ class TestCacheInvalidation:
         for kwargs in captured["get"]:
             assert "embedding_function" in kwargs
             assert kwargs["embedding_function"] is not None
+
+
+# ── Replacement directory at the palace path ───────────────────────────
+
+
+def test_mcp_releases_its_cached_client_to_open_a_replacement_directory(
+    monkeypatch, config, palace_path, kg
+):
+    """A healthy replacement at the same path opens once MCP gives back its old client."""
+    from chromadb.api.shared_system_client import SharedSystemClient
+
+    from mempalace import mcp_server
+    from mempalace.backends import chroma as chroma_module
+    from mempalace.palace_identity import capture_palace_identity
+
+    _patch_mcp_server(monkeypatch, config, kg)
+    old = mcp_server._get_collection(create=True)
+    assert old is not None
+    live_path = capture_palace_identity(palace_path).path
+    old_system = SharedSystemClient._identifier_to_system[live_path]
+
+    os.rename(palace_path, palace_path + ".retired")  # directory B takes A's place
+    os.makedirs(palace_path)
+
+    replacement = mcp_server._get_collection(create=True)
+
+    assert replacement is not None
+    new_system = SharedSystemClient._identifier_to_system[live_path]
+    assert new_system is not old_system
+    recorded_key, recorded_system = chroma_module._PATH_BOUND_KEYS[live_path]
+    assert recorded_system is new_system
+    assert recorded_key == capture_palace_identity(palace_path).key
+
+
+def test_mcp_replacement_stays_refused_while_another_owner_holds_the_old_system(
+    monkeypatch, config, palace_path, kg
+):
+    from mempalace import mcp_server
+    from mempalace.palace_identity import PalaceIdentityError
+
+    _patch_mcp_server(monkeypatch, config, kg)
+    assert mcp_server._get_collection(create=True) is not None
+    other_owner = ChromaBackend.make_client(palace_path)  # a second handle, not MCP's
+    try:
+        os.rename(palace_path, palace_path + ".retired")
+        os.makedirs(palace_path)
+        with pytest.raises(PalaceIdentityError, match="held open"):
+            mcp_server._get_client()
+    finally:
+        ChromaBackend._close_client(other_owner)
+
+
+def test_reconnect_gives_back_the_cached_client(monkeypatch, config, palace_path, kg):
+    from mempalace import mcp_server
+
+    _patch_mcp_server(monkeypatch, config, kg)
+    assert mcp_server._get_collection(create=True) is not None
+    cached = mcp_server._client_cache
+    released = []
+    real_release = ChromaBackend._release_superseded_client
+    monkeypatch.setattr(
+        ChromaBackend,
+        "_release_superseded_client",
+        staticmethod(lambda client: released.append(client) or real_release(client)),
+    )
+
+    result = mcp_server.tool_reconnect()
+
+    assert result["success"] is True
+    assert released and released[0] is cached
+    assert mcp_server._client_cache is not cached

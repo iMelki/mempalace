@@ -1325,9 +1325,33 @@ class ChromaBackend(BaseBackend):
         (mempalace#50). The first close still uses the client's public
         ``close()``; later calls are no-ops.
         """
+        from chromadb.api.shared_system_client import SharedSystemClient
+
         from ..native_lifecycle import close_chroma_client
 
-        close_chroma_client(client, strict=True)
+        identifier = getattr(client, "_identifier", None)
+        system = (
+            SharedSystemClient._identifier_to_system.get(identifier)
+            if isinstance(identifier, str)
+            else None
+        )
+        try:
+            close_chroma_client(client, strict=True)
+        except Exception as exc:
+            # ChromaDB drops the last client's registry entry BEFORE calling stop(). If
+            # stop() then fails the path looks free (no entry) although the system may
+            # still hold the directory, so an empty registry is not proof of teardown:
+            # refuse the path until the process restarts, as for a failed eviction.
+            if (
+                system is not None
+                and SharedSystemClient._identifier_to_system.get(identifier) is not system
+            ):
+                _POISONED_PATHS[identifier] = type(exc).__name__
+            raise
+        if isinstance(identifier, str):
+            # The last close took the system down: do not keep the stopped system alive
+            # in the per-path record. A record for a still-shared system is kept.
+            _drop_dead_path_record(identifier)
 
     def _client(self, palace):
         """Return a cached ``PersistentClient``, rebuilding on inode/mtime change.
