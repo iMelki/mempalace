@@ -2086,7 +2086,18 @@ class TestCacheInvalidation:
 
 # ── Replacement directory at the palace path ───────────────────────────
 
+# Both tests rename the palace directory while a live Chroma client still holds its
+# SQLite database open. Windows refuses to rename a directory that has open files in it
+# (WinError 5), so a palace cannot be replaced underneath an open client there and the
+# stale-client case these tests cover does not arise on that platform.
+_REPLACED_UNDER_AN_OPEN_CLIENT = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows cannot rename a directory whose files are open, so a palace cannot "
+    "be replaced underneath a live Chroma client there",
+)
 
+
+@_REPLACED_UNDER_AN_OPEN_CLIENT
 def test_mcp_releases_its_cached_client_to_open_a_replacement_directory(
     monkeypatch, config, palace_path, kg
 ):
@@ -2116,6 +2127,7 @@ def test_mcp_releases_its_cached_client_to_open_a_replacement_directory(
     assert recorded_key == capture_palace_identity(palace_path).key
 
 
+@_REPLACED_UNDER_AN_OPEN_CLIENT
 def test_mcp_replacement_stays_refused_while_another_owner_holds_the_old_system(
     monkeypatch, config, palace_path, kg
 ):

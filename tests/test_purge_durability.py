@@ -1,6 +1,7 @@
 """Purge-state durability and ordering (PR #103 review follow-ups)."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -83,14 +84,27 @@ def test_purge_progress_whose_directory_sync_fails_does_not_authorize_a_delete(
         tmp_path
     )
     progress = recovery_path.with_name(recovery_path.name + ".purge-progress.drawers")
-    real_sync = write_receipts_module._fsync_directory
+    if os.name == "nt":
+        # Windows makes the entry durable in the move itself (MoveFileEx with
+        # MOVEFILE_WRITE_THROUGH) and has no directory fsync: the file is moved into
+        # place, then the write-through reports failure.
+        real_move = write_receipts_module._windows_move_file_write_through
 
-    def sync(path):
-        if progress.exists() and Path(path) == progress.parent:
-            raise OSError("directory sync failed")
-        return real_sync(path)
+        def move(source, destination, **kwargs):
+            real_move(source, destination, **kwargs)
+            if Path(destination).resolve() == progress.resolve():
+                raise OSError("write-through move failed")
 
-    monkeypatch.setattr(write_receipts_module, "_fsync_directory", sync)
+        monkeypatch.setattr(write_receipts_module, "_windows_move_file_write_through", move)
+    else:
+        real_sync = write_receipts_module._fsync_directory
+
+        def sync(path):
+            if progress.exists() and Path(path) == progress.parent:
+                raise OSError("directory sync failed")
+            return real_sync(path)
+
+        monkeypatch.setattr(write_receipts_module, "_fsync_directory", sync)
 
     with pytest.raises(ReceiptRecoveryError, match="could not record the purge plan"):
         _purge(store, collection, source_locator, baseline, snapshot, recovery_path)

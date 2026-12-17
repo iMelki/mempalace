@@ -30,6 +30,8 @@
   cached client before reopening a replacement directory, and `reconnect` closes it.
 - dedup, repair max-seq-id, prune, replay and rebuild act on the `PalaceIdentity` their
   write lock holds, and verify it before path-based mutations.
+- `repair --mode max-seq-id` closes its SQLite connections instead of leaving them open
+  through the confirmation prompt (on Windows they kept the palace directory pinned).
 - Windows test runs no longer need `pwsh` unless the native identity smoke tests run.
 
 ## 2026-10-13 — Count fact-checker edit distance instead of wall-clock time
