@@ -113,6 +113,7 @@ markers = [
     "benchmark: scale/performance benchmark tests",
     "slow: tests that take more than 30 seconds",
     "stress: destructive scale tests (100K+ drawers)",
+    "native_identity: uses the real Windows maintenance owner identity (needs pwsh)",
 ]
 
 [tool.coverage.run]
