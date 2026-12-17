@@ -761,3 +761,30 @@ def test_closing_one_of_two_sharing_clients_keeps_the_path_record(backends, tmp_
 
     assert path in SharedSystemClient._identifier_to_system
     assert chroma_module._PATH_BOUND_KEYS[path][1] is SharedSystemClient._identifier_to_system[path]
+
+
+def test_create_refuses_an_inode_zero_directory_before_changing_its_mode(
+    backends, tmp_path, monkeypatch
+):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    palace.chmod(0o755)
+    real = os.stat(palace)
+    no_inode = os.stat_result((real.st_mode, 0, *tuple(real)[2:10]))
+    monkeypatch.setattr(
+        chroma_module,
+        "_capture_for_open",
+        lambda _path: PalaceIdentity(path=str(palace), stat_result=no_inode),
+    )
+    chmods = []
+    real_chmod = os.chmod
+    monkeypatch.setattr(
+        chroma_module.os, "chmod", lambda p, m, *a, **k: chmods.append(p) or real_chmod(p, m)
+    )
+
+    with pytest.raises(PalaceIdentityError, match="no stable file identity"):
+        backends().get_collection(str(palace), "drawers", create=True)
+
+    assert chmods == []
+    if os.name != "nt":
+        assert palace.stat().st_mode & 0o777 == 0o755

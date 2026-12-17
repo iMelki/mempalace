@@ -38,7 +38,7 @@ from .mine_exclusions import (
     load_variant_settings,
     read_project_config,
 )
-from .palace_identity import PalaceIdentity, capture_palace_identity
+from .palace_identity import PalaceIdentity, PalaceIdentityError, capture_palace_identity
 from .receipt_verifier import ReceiptVerificationError, verify_receipt
 from .mine_progress import (
     MineManifestDrift,
@@ -919,7 +919,7 @@ def add_drawer(
     """
     identity = getattr(getattr(collection, "_origin", None), "identity", None)
     if not isinstance(identity, PalaceIdentity):
-        raise ValueError(
+        raise PalaceIdentityError(
             "add_drawer refused: the collection has no verifiable palace origin. Pass a "
             "collection returned by get_collection()."
         )

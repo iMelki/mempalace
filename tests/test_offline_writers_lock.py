@@ -307,7 +307,7 @@ def test_add_drawer_refuses_a_collection_whose_origin_is_unknown(free_palace):
     collection = MagicMock(spec=["upsert", "_origin"])
     collection._origin = None
 
-    with pytest.raises(ValueError, match="no verifiable palace origin"):
+    with pytest.raises(PalaceIdentityError, match="no verifiable palace origin"):
         add_drawer(
             collection, "w", "r", "content", "src.md", 0, "agent", palace_path=str(free_palace)
         )
@@ -319,7 +319,7 @@ def test_add_drawer_does_not_trust_palace_path_over_the_collection_origin(free_p
     """A palace_path alone must not stand in for an origin the collection does not have."""
     collection = MagicMock(spec=["upsert"])
 
-    with pytest.raises(ValueError, match="no verifiable palace origin"):
+    with pytest.raises(PalaceIdentityError, match="no verifiable palace origin"):
         add_drawer(
             collection, "w", "r", "content", "src.md", 0, "agent", palace_path=str(free_palace)
         )

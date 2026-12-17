@@ -1623,6 +1623,9 @@ class ChromaBackend(BaseBackend):
         palace_path = identity.path
 
         if create:
+            # Refuse a directory that cannot be opened BEFORE changing its mode: a refused
+            # call must not change who else can read an existing directory.
+            _require_file_id_to_open(identity)
             try:
                 os.chmod(palace_path, 0o700)
             except (OSError, NotImplementedError):
