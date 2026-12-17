@@ -861,3 +861,51 @@ def test_mine_does_not_remove_other_processes_pid_file(tmp_path):
 
     assert pid_file.exists(), "Foreign PID entries must not be removed"
     assert pid_file.read_text().strip() == str(other_pid)
+
+
+def test_mine_reports_unreadable_sources_as_a_partial_run(tmp_path, monkeypatch, capsys):
+    """A source skipped for an unreadable legacy receipt is not mined, and the run says so."""
+    from mempalace import miner
+    from mempalace.write_receipts import LegacyReceiptUnreadableError
+
+    monkeypatch.setattr(miner, "_compute_topic_tunnels_for_wing", lambda wing: 0)
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    for name in ("a.md", "b.md"):
+        write_file(project_root / name, f"Prose for {name} long enough to chunk. " * 20)
+    with open(project_root / "mempalace.yaml", "w") as f:
+        yaml.dump({"wing": "partial", "rooms": [{"name": "general"}]}, f)
+    real_process = miner.process_file
+
+    def process(**kwargs):
+        if Path(kwargs["filepath"]).name == "a.md":
+            raise LegacyReceiptUnreadableError("legacy-receipt-unreadable")
+        return real_process(**kwargs)
+
+    monkeypatch.setattr(miner, "process_file", process)
+
+    result = mine(str(project_root), str(tmp_path / "palace"))
+
+    out = capsys.readouterr().out
+    assert result["partial"] is True
+    assert result["sources_not_mined"] == 1
+    assert result["files_processed"] == 1  # the independent source was still mined
+    assert "Done (partial): 1 source(s) were not mined." in out
+    assert "Sources not mined (legacy-receipt-unreadable): 1" in out
+    assert "  Done.\n" not in out
+
+
+def test_mine_complete_run_is_not_partial(tmp_path, monkeypatch):
+    from mempalace import miner
+
+    monkeypatch.setattr(miner, "_compute_topic_tunnels_for_wing", lambda wing: 0)
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    write_file(project_root / "a.md", "Prose long enough to chunk. " * 20)
+    with open(project_root / "mempalace.yaml", "w") as f:
+        yaml.dump({"wing": "whole", "rooms": [{"name": "general"}]}, f)
+
+    result = mine(str(project_root), str(tmp_path / "palace"))
+
+    assert result["partial"] is False
+    assert result["sources_not_mined"] == 0

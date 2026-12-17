@@ -1218,3 +1218,31 @@ def test_cmd_repair_trailing_slash_does_not_recurse():
     palace_path = os.path.expanduser(args.palace).rstrip(os.sep)
     backup_path = palace_path + ".backup"
     assert not backup_path.startswith(palace_path + os.sep)
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_mine_partial_run_exits_with_the_partial_status(mock_config_cls, capsys):
+    from mempalace.miner import MINE_PARTIAL_EXIT_CODE
+
+    mock_config_cls.return_value.palace_path = "/fake/palace"
+    args = argparse.Namespace(
+        dir="/src",
+        palace=None,
+        mode="projects",
+        wing=None,
+        agent="mempalace",
+        limit=0,
+        dry_run=False,
+        no_gitignore=False,
+        include_ignored=[],
+        extract="exchange",
+    )
+    partial = {"partial": True, "sources_not_mined": 2}
+    with (
+        patch("mempalace.miner.mine", return_value=partial),
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        cmd_mine(args)
+
+    assert exc_info.value.code == MINE_PARTIAL_EXIT_CODE != 0
+    assert "2 source(s) were not mined" in capsys.readouterr().err

@@ -544,11 +544,11 @@ def cmd_mine(args):
             )
             sys.exit(MINE_LOCK_CONFLICT_EXIT_CODE)
     else:
-        from .miner import MINE_LOCK_CONFLICT_EXIT_CODE, mine
+        from .miner import MINE_LOCK_CONFLICT_EXIT_CODE, MINE_PARTIAL_EXIT_CODE, mine
         from .palace import MineAlreadyRunning
 
         try:
-            mine(
+            result = mine(
                 project_dir=args.dir,
                 palace_path=palace_path,
                 wing_override=args.wing,
@@ -571,6 +571,13 @@ def cmd_mine(args):
                 file=sys.stderr,
             )
             sys.exit(MINE_LOCK_CONFLICT_EXIT_CODE)
+        if isinstance(result, dict) and result.get("partial"):
+            print(
+                f"mempalace: {result['sources_not_mined']} source(s) were not mined; "
+                "the run is incomplete.",
+                file=sys.stderr,
+            )
+            sys.exit(MINE_PARTIAL_EXIT_CODE)
 
 
 def cmd_variants(args):
