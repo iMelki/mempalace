@@ -788,3 +788,32 @@ def test_create_refuses_an_inode_zero_directory_before_changing_its_mode(
     assert chmods == []
     if os.name != "nt":
         assert palace.stat().st_mode & 0o777 == 0o755
+
+
+def test_a_close_holds_the_path_lock_until_its_record_cleanup_is_done(
+    backends, tmp_path, monkeypatch
+):
+    # Another open of the same path must not record a fresh system between the final close
+    # and the cleanup of the dead record, or the cleanup could drop that fresh record.
+    import mempalace.native_lifecycle as lifecycle
+
+    palace = tmp_path / "palace"
+    backend = backends()
+    backend.get_collection(str(palace), "drawers", create=True)
+    path = _live_path(palace)
+    real_close = lifecycle.close_chroma_client
+    seen = []
+
+    def close_then_probe(client, **kwargs):
+        result = real_close(client, **kwargs)
+        lock = chroma_module._path_bound_lock(path)
+        probe = threading.Thread(target=lambda: seen.append(lock.acquire(blocking=False)))
+        probe.start()
+        probe.join()
+        return result
+
+    monkeypatch.setattr(lifecycle, "close_chroma_client", close_then_probe)
+    backend.close_palace(str(palace))
+
+    assert seen == [False]  # another thread could not take the path between the two steps
+    assert path not in chroma_module._PATH_BOUND_KEYS

@@ -2128,6 +2128,41 @@ def test_mcp_releases_its_cached_client_to_open_a_replacement_directory(
 
 
 @_REPLACED_UNDER_AN_OPEN_CLIENT
+def test_mcp_reprobes_capacity_for_the_replacement_it_retries_to_open(
+    monkeypatch, config, palace_path, kg
+):
+    """The retry after releasing the old client is gated by a fresh capacity verdict."""
+    from mempalace import mcp_server
+
+    _patch_mcp_server(monkeypatch, config, kg)
+    assert mcp_server._get_collection(create=True) is not None
+    os.rename(palace_path, palace_path + ".retired")
+    os.makedirs(palace_path)
+
+    probes = []
+
+    def probe(**_kwargs):
+        probes.append(len(probes))
+        # The first verdict is healthy; the one for the instance actually retried is not.
+        monkeypatch.setattr(mcp_server, "_vector_disabled", len(probes) > 1)
+        monkeypatch.setattr(mcp_server, "_vector_disabled_reason", "replacement unproven")
+
+    built = []
+    real_make = ChromaBackend.make_client
+    monkeypatch.setattr(mcp_server, "_refresh_vector_disabled_flag", probe)
+    monkeypatch.setattr(
+        ChromaBackend,
+        "make_client",
+        staticmethod(lambda path: built.append(path) or real_make(path)),
+    )
+
+    with pytest.raises(RuntimeError, match="replacement unproven"):
+        mcp_server._get_client()
+    assert len(probes) == 2
+    assert len(built) == 1  # only the refused first attempt; the retry never opened
+
+
+@_REPLACED_UNDER_AN_OPEN_CLIENT
 def test_mcp_replacement_stays_refused_while_another_owner_holds_the_old_system(
     monkeypatch, config, palace_path, kg
 ):

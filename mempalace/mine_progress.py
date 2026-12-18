@@ -513,7 +513,20 @@ class MineProgressJournal:
         self.recovered_torn_bytes = 0
         self._records_cache: list[dict] | None = None
         self._records_cache_stat: tuple[int, int, int] | None = None
+        missing = []
+        directory = self.path.parent
+        while not directory.exists():
+            missing.append(directory)
+            directory = directory.parent
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # A directory created here exists only once its entry in its parent is durable:
+        # sync each new entry, outermost first, before any progress or refresh record
+        # is committed inside it. Modes are left as the operator's umask made them.
+        try:
+            for created in reversed(missing):
+                _fsync_directory(created.parent)
+        except OSError as exc:
+            raise MineProgressError("mine progress directory could not be made durable") from exc
 
     def verified_prefix(self) -> int:
         return len(self.records())

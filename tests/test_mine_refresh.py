@@ -526,3 +526,23 @@ def test_refresh_keeps_the_progress_directory_mode(tmp_path, monkeypatch):
     assert list(refresh_dir.glob("*.json"))  # the refresh really published events
     assert progress.parent.stat().st_mode & 0o777 == 0o775
     assert refresh_dir.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks and directory modes")
+def test_refresh_refuses_a_symlinked_sidecar_before_changing_any_mode(tmp_path, monkeypatch):
+    # The sidecar is the durability anchor whose chain is made private. Through a symlink
+    # that would chmod a directory outside the progress location.
+    fixture = _interrupted(tmp_path, monkeypatch)
+    project, palace, plan, progress = fixture
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o755)
+    Path(str(progress) + ".refresh").symlink_to(outside, target_is_directory=True)
+    source = project / "a.md"
+    source.write_text(source.read_text().replace("Original", "Modified"), encoding="utf-8")
+
+    with pytest.raises(MineProgressError, match="must not be a symlink"):
+        _resume(fixture)
+
+    assert outside.stat().st_mode & 0o777 == 0o755
+    assert list(outside.iterdir()) == []

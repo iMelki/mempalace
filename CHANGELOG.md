@@ -33,6 +33,11 @@
 - `repair --mode max-seq-id` closes its SQLite connections instead of leaving them open
   through the confirmation prompt (on Windows they kept the palace directory pinned).
 - Windows test runs no longer need `pwsh` unless the native identity smoke tests run.
+- A Chroma close and its path-record cleanup run under the path lock, so a concurrent
+  open's fresh record is never dropped.
+- The refresh journal refuses a symlinked `.refresh` sidecar before any mode change, and a
+  newly created `--progress-jsonl` directory has its entry synced in its parent.
+- MCP re-runs the HNSW capacity check before retrying an open refused for identity.
 
 ## 2026-10-13 — Count fact-checker edit distance instead of wall-clock time
 

@@ -660,3 +660,26 @@ def test_interrupted_mine_resumes_exact_prefix_and_matches_baseline(tmp_path, mo
         progress_jsonl=str(interrupted_progress),
     )
     assert _snapshot_outputs(resumed_palace) != before
+
+
+def test_progress_syncs_each_newly_created_directory_entry(tmp_path, monkeypatch):
+    import mempalace.mine_progress as mine_progress
+
+    project = tmp_path / "project"
+    _write_project(project, names=("one.md",))
+    manifest = build_source_manifest(
+        project_path=project, files=[project / "one.md"], contract=_contract()
+    )
+    synced = []
+    real_sync = mine_progress._fsync_directory
+    monkeypatch.setattr(
+        mine_progress, "_fsync_directory", lambda path: synced.append(Path(path)) or real_sync(path)
+    )
+    base = tmp_path.resolve()
+
+    MineProgressJournal(base / "new" / "deeper" / "progress.jsonl", manifest=manifest)
+    assert synced == [base, base / "new"]  # each new entry, outermost first
+
+    synced.clear()
+    MineProgressJournal(base / "new" / "deeper" / "again.jsonl", manifest=manifest)
+    assert synced == []  # nothing created, nothing to sync

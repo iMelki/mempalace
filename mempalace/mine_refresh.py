@@ -134,6 +134,11 @@ class PrefixRefreshJournal:
             **payload,
         }
         record["event_digest"] = _digest(record)
+        # The sidecar is the durability anchor, and the anchor's chain is made private
+        # (0o700). A symlinked sidecar would hand that mode change to whatever directory it
+        # points at, so refuse it before anything is created or changed.
+        if self.root.is_symlink():
+            raise MineProgressError("refresh journal directory must not be a symlink")
         _atomic_write_json(
             self.root / f"{len(self.records):08d}.json",
             record,

@@ -686,6 +686,11 @@ def _get_client_locked():
             _collection_cache = None
             ChromaBackend._release_superseded_client(superseded)
             superseded = None
+            # The capacity verdict above may describe a directory other than the one the
+            # retry opens: prove the instance actually opened, before Chroma loads it.
+            _refresh_vector_disabled_flag()
+            if _vector_disabled:
+                raise RuntimeError(_vector_disabled_reason or "HNSW capacity is not proven healthy")
             client = ChromaBackend.make_client(_config.palace_path)
         _client_cache = client
         _collection_cache = None
