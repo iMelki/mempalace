@@ -16,7 +16,7 @@ from mempalace import dedup, repair
 from mempalace.palace import writes_under_palace_lock
 from mempalace.palace_identity import PalaceIdentity, PalaceIdentityError
 
-from test_repair import _seed_poisoned_max_seq_id
+from test_repair import _seed_poisoned_max_seq_id, _seed_sqlite_replay_palace
 
 
 def _symlinked_palaces(tmp_path):
@@ -203,3 +203,66 @@ def test_prune_refuses_a_queue_that_changed_before_the_lock(tmp_path, monkeypatc
 
     backend.get_collection.assert_not_called()
     assert "changed under the lock" in capsys.readouterr().out
+
+
+def _replace_palace(palace, tmp_path):
+    os.rename(palace, str(tmp_path / "retired"))
+    os.makedirs(palace)  # another directory, with nothing of the run in it, takes the path
+
+
+def _replay_with_replacement(tmp_path, monkeypatch, *, during, artifact_dir=None):
+    palace = str(tmp_path / "palace")
+    _seed_sqlite_replay_palace(palace)
+    backend = MagicMock()
+    monkeypatch.setattr(repair, "ChromaBackend", MagicMock(return_value=backend))
+    real_confirm = __import__("mempalace.migrate", fromlist=["x"]).confirm_destructive_action
+
+    if during == "confirmation":
+
+        def replace_then_confirm(*args, **kwargs):
+            _replace_palace(palace, tmp_path)
+            return real_confirm(*args, **kwargs)
+
+        monkeypatch.setattr("mempalace.migrate.confirm_destructive_action", replace_then_confirm)
+    else:
+        monkeypatch.setattr(
+            repair, "_close_chroma_handles", lambda path: _replace_palace(palace, tmp_path)
+        )
+
+    result = repair.repair_sqlite_replay(palace, assume_yes=True, artifact_dir=artifact_dir)
+    return palace, backend, result
+
+
+@pytest.mark.parametrize(
+    "during, reason",
+    [("confirmation", "snapshot-failed"), ("snapshot", "delete-failed")],
+)
+def test_replay_writes_no_artifacts_into_a_replacement_palace(
+    tmp_path, monkeypatch, during, reason
+):
+    palace, backend, result = _replay_with_replacement(tmp_path, monkeypatch, during=during)
+
+    assert result["status"] == "failed"
+    assert result["reason"] == reason
+    assert "palace identity refused" in result["error"]
+    assert result["events"][-1]["event"] == "failed"  # still reported in the result
+    assert result["result_json"] is None
+    assert result["events_log"] is None
+    assert os.listdir(palace) == []  # the replacement got no artifacts or snapshot
+    backend.delete_collection.assert_not_called()
+
+
+def test_replay_still_writes_an_outside_artifact_dir_when_the_palace_is_replaced(
+    tmp_path, monkeypatch
+):
+    artifact_dir = tmp_path / "artifacts"
+    palace, _backend, result = _replay_with_replacement(
+        tmp_path, monkeypatch, during="confirmation", artifact_dir=str(artifact_dir)
+    )
+
+    assert result["reason"] == "snapshot-failed"
+    assert os.listdir(palace) == []
+    with open(result["result_json"], encoding="utf-8") as f:
+        assert '"snapshot-failed"' in f.read()
+    with open(result["events_log"], encoding="utf-8") as f:
+        assert f.read().splitlines()[-1].count('"failed"') == 1

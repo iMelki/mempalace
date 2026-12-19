@@ -41,6 +41,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
 from .palace import exit_75_when_write_locked, writes_under_palace_lock
+from .palace_identity import PalaceIdentityError
 
 COLLECTION_NAME = "mempalace_drawers"
 CLOSETS_COLLECTION_NAME = "mempalace_closets"
@@ -65,6 +66,16 @@ def _append_jsonl(path: str, payload: dict[str, Any]) -> None:
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(payload, sort_keys=True))
         f.write("\n")
+
+
+def _is_within(path: str, root: str) -> bool:
+    """True when ``path`` is ``root`` or lies under it (lexically, after normalizing)."""
+    path = os.path.normcase(os.path.abspath(path))
+    root = os.path.normcase(os.path.abspath(root))
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:  # different drives on Windows
+        return False
 
 
 def _sqlite_replay_artifact_paths(
@@ -871,6 +882,20 @@ def _repair_sqlite_replay(  # noqa: C901
         if events_log:
             _append_jsonl(str(events_log), payload)
 
+    def identity_lost() -> None:
+        # The locked directory no longer holds the path: whatever is there now is another
+        # palace. Artifacts kept under the palace path would land in it, so stop writing
+        # them; the events stay in the returned result. An artifact dir outside the
+        # palace is not affected.
+        artifacts = result.get("artifact_dir")
+        if artifacts and _is_within(str(artifacts), palace_path):
+            result["result_json"] = None
+            result["events_log"] = None
+            result["warnings"].append(
+                "palace directory was replaced during confirmation; "
+                "no artifacts were written to the replacement"
+            )
+
     def finish(
         status: str,
         *,
@@ -1041,6 +1066,12 @@ def _repair_sqlite_replay(  # noqa: C901
         print(f"  Warning: {warning}.")
     try:
         _verify_locked_identity(locked)
+    except PalaceIdentityError as exc:
+        identity_lost()
+        print(f"  ERROR creating source snapshot: {exc}")
+        event("failed", reason="snapshot-failed", error=str(exc))
+        return finish("failed", reason="snapshot-failed", aborted=True, error=str(exc))
+    try:
         shutil.copy2(db_path, source_db)
     except Exception as exc:
         print(f"  ERROR creating source snapshot: {exc}")
@@ -1057,6 +1088,13 @@ def _repair_sqlite_replay(  # noqa: C901
     print("  Rebuilding collection from SQLite snapshot...")
     try:
         _verify_locked_identity(locked)
+    except PalaceIdentityError as exc:
+        identity_lost()
+        print(f"  ERROR deleting collection: {exc}")
+        print("  No replay performed; the palace path now holds another directory.")
+        event("failed", reason="delete-failed", error=str(exc))
+        return finish("failed", reason="delete-failed", aborted=True, error=str(exc))
+    try:
         backend.delete_collection(target, collection_name)
     except Exception as exc:
         print(f"  ERROR deleting collection: {exc}")

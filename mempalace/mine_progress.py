@@ -513,20 +513,7 @@ class MineProgressJournal:
         self.recovered_torn_bytes = 0
         self._records_cache: list[dict] | None = None
         self._records_cache_stat: tuple[int, int, int] | None = None
-        missing = []
-        directory = self.path.parent
-        while not directory.exists():
-            missing.append(directory)
-            directory = directory.parent
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        # A directory created here exists only once its entry in its parent is durable:
-        # sync each new entry, outermost first, before any progress or refresh record
-        # is committed inside it. Modes are left as the operator's umask made them.
-        try:
-            for created in reversed(missing):
-                _fsync_directory(created.parent)
-        except OSError as exc:
-            raise MineProgressError("mine progress directory could not be made durable") from exc
+        _ensure_durable_directory(self.path.parent)
 
     def verified_prefix(self) -> int:
         return len(self.records())
@@ -827,13 +814,57 @@ def _is_hmac_identity(value: Any) -> bool:
     )
 
 
+def _ensure_durable_directory(directory: Path) -> None:
+    """Create ``directory`` and make every newly created entry durable in its parent.
+
+    A directory created here exists only once its entry in its parent is durable: each
+    new entry is synced, outermost first, before any progress or refresh record is
+    committed inside it. Only directories this call created itself are tracked; if a
+    sync fails they are removed again (innermost first, and only while still empty), so
+    a retry finds them missing and repeats the sync instead of skipping it. Modes are
+    left as the operator's umask made them, and existing directories are never touched.
+    """
+    missing = []
+    probe = directory
+    while not probe.exists():
+        missing.append(probe)
+        probe = probe.parent
+    created: list[Path] = []
+
+    def remove_created() -> None:
+        for new_directory in reversed(created):
+            try:
+                os.rmdir(new_directory)
+            except OSError:
+                return  # no longer empty or not removable: leave it and its ancestors
+
+    try:
+        for new_directory in reversed(missing):
+            try:
+                os.mkdir(new_directory)
+            except FileExistsError:
+                if not new_directory.is_dir():
+                    raise
+                continue  # made by someone else; not ours to sync or remove
+            created.append(new_directory)
+    except OSError:
+        remove_created()
+        raise
+    try:
+        for new_directory in created:
+            _fsync_directory(new_directory.parent)
+    except OSError as exc:
+        remove_created()
+        raise MineProgressError("mine progress directory could not be made durable") from exc
+
+
 def _fsync_directory(path: Path) -> None:
     if os.name == "nt":
+        # Windows cannot open a directory for fsync; NTFS journals the entry itself.
         return
-    try:
-        fd = os.open(str(path), os.O_RDONLY)
-    except OSError:
-        return
+    # On POSIX an unopenable parent means its entry cannot be made durable: let the
+    # error reach the caller instead of quietly skipping the sync.
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         os.fsync(fd)
     finally:

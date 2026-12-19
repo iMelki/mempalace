@@ -38,6 +38,12 @@
 - The refresh journal refuses a symlinked `.refresh` sidecar before any mode change, and a
   newly created `--progress-jsonl` directory has its entry synced in its parent.
 - MCP re-runs the HNSW capacity check before retrying an open refused for identity.
+- A new `--progress-jsonl` directory whose parent cannot be opened for sync (POSIX) now
+  fails with `MineProgressError` instead of skipping the sync; Windows still skips it.
+- If syncing a new progress directory entry fails, the empty directories that run created
+  are removed again, so a retry repeats the sync; existing directories are left as they are.
+- `repair --mode sqlite-replay` writes no `events.jsonl` or `result.json` under the palace
+  path once the locked directory was found replaced; an artifact dir outside it still gets them.
 
 ## 2026-10-13 — Count fact-checker edit distance instead of wall-clock time
 
