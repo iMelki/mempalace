@@ -2200,3 +2200,67 @@ def test_reconnect_gives_back_the_cached_client(monkeypatch, config, palace_path
     assert result["success"] is True
     assert released and released[0] is cached
     assert mcp_server._client_cache is not cached
+
+
+@_REPLACED_UNDER_AN_OPEN_CLIENT
+def test_mcp_write_scope_on_the_old_palace_refuses_the_replacement_retry(
+    monkeypatch, config, palace_path, kg
+):
+    """A write request locked on the old directory must not open its replacement."""
+    from mempalace import mcp_server
+    from mempalace.palace import mine_palace_lock
+    from mempalace.write_receipts import managed_write_scope
+
+    _patch_mcp_server(monkeypatch, config, kg)
+    assert mcp_server._get_collection(create=True) is not None
+    cached = mcp_server._client_cache
+    built, released = [], []
+    real_make = ChromaBackend.make_client
+    monkeypatch.setattr(
+        ChromaBackend,
+        "make_client",
+        staticmethod(lambda path: built.append(path) or real_make(path)),
+    )
+    real_release = ChromaBackend._release_superseded_client
+    monkeypatch.setattr(
+        ChromaBackend,
+        "_release_superseded_client",
+        staticmethod(lambda client: released.append(client) or real_release(client)),
+    )
+
+    with managed_write_scope(palace_path, lock_factory=mine_palace_lock):
+        os.rename(palace_path, palace_path + ".retired")
+        os.makedirs(palace_path)
+        before = sorted(os.listdir(palace_path))
+        assert mcp_server._get_collection(create=True) is None
+
+    assert len(built) == 1  # only the refused first attempt; no retry on the replacement
+    assert [client for client in released if client is not None] == []  # kept under the lock
+    assert sorted(os.listdir(palace_path)) == before  # nothing created in the replacement
+    assert mcp_server._superseded_client is cached  # kept for the next open to give back
+
+    # Outside the write scope the handoff proceeds: the old client is given back first.
+    assert mcp_server._get_collection(create=True) is not None
+    assert cached in released
+    assert mcp_server._superseded_client is None
+    assert mcp_server._client_cache is not cached
+
+
+@_REPLACED_UNDER_AN_OPEN_CLIENT
+def test_mcp_write_scope_on_the_replacement_still_retries_the_open(
+    monkeypatch, config, palace_path, kg
+):
+    from mempalace import mcp_server
+    from mempalace.palace import mine_palace_lock
+    from mempalace.write_receipts import managed_write_scope
+
+    _patch_mcp_server(monkeypatch, config, kg)
+    assert mcp_server._get_collection(create=True) is not None
+    old = mcp_server._client_cache
+    os.rename(palace_path, palace_path + ".retired")
+    os.makedirs(palace_path)
+
+    with managed_write_scope(palace_path, lock_factory=mine_palace_lock):
+        assert mcp_server._get_collection(create=True) is not None
+
+    assert mcp_server._client_cache is not old

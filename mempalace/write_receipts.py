@@ -217,6 +217,12 @@ def managed_write_scope(
             _MANAGED_WRITE_SCOPE.reset(token)
 
 
+def current_managed_write_identity() -> Optional[PalaceIdentity]:
+    """The identity locked by the managed write scope active in this context, if any."""
+    scope = _MANAGED_WRITE_SCOPE.get()
+    return scope.identity if scope is not None else None
+
+
 def _identity_of(palace_path) -> Optional[PalaceIdentity]:
     """The palace's identity, or None when it does not exist yet."""
     if isinstance(palace_path, PalaceIdentity):

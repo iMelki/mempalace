@@ -44,6 +44,17 @@
   are removed again, so a retry repeats the sync; existing directories are left as they are.
 - `repair --mode sqlite-replay` writes no `events.jsonl` or `result.json` under the palace
   path once the locked directory was found replaced; an artifact dir outside it still gets them.
+- Progress directory setup refuses a path whose existing part is a regular file, syncs an
+  entry that another process created first (without ever removing it), and marks each new
+  directory until its entry is synced, so a directory cleanup could not remove is synced on
+  the next attempt before anything is accepted.
+- A progress journal whose first record was written but whose entry sync failed is synced
+  again before that record is accepted (same journal or a new run).
+- Replay artifact dirs are judged after resolving symlinks, so an alias into the palace is
+  not written after the palace was replaced.
+- An MCP write request holding the old palace's lock no longer hands off the cached client
+  and opens a replacement directory; it refuses, and the next open outside a write request
+  does the handoff.
 
 ## 2026-10-13 — Count fact-checker edit distance instead of wall-clock time
 

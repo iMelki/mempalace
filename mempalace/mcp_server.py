@@ -82,6 +82,7 @@ from .searcher import search_memories  # noqa: E402
 from .palace import MineAlreadyRunning, mine_palace_lock  # noqa: E402
 from .write_receipts import (  # noqa: E402
     _collection_rows_for_ids,
+    current_managed_write_identity,
     managed_write_scope,
 )
 from .mcp_managed_writes import (  # noqa: E402
@@ -149,6 +150,9 @@ else:
 
 
 _client_cache = None
+# A replaced client that a write request refused to hand off under the old palace's lock;
+# the next open outside such a request gives it back before opening the replacement.
+_superseded_client = None
 _collection_cache = None
 _collection_cache_lock = threading.RLock()
 _palace_db_inode = 0  # inode of chroma.sqlite3 at cache time
@@ -640,7 +644,8 @@ def _get_client_locked():
         _palace_db_inode, \
         _palace_db_mtime, \
         _metadata_cache, \
-        _metadata_cache_time
+        _metadata_cache_time, \
+        _superseded_client
     db_path = os.path.join(_config.palace_path, "chroma.sqlite3")
     try:
         st = os.stat(db_path)
@@ -654,7 +659,7 @@ def _get_client_locked():
     # collection, invalidate so we don't serve stale data.  Without this,
     # both stored and current values are 0 on the first call after deletion,
     # making inode_changed and mtime_changed both False.
-    superseded = None
+    superseded = _superseded_client
     if not os.path.isfile(db_path) and _collection_cache is not None:
         superseded, _client_cache = _client_cache, None
         _collection_cache = None
@@ -679,11 +684,25 @@ def _get_client_locked():
         except PalaceIdentityError:
             if superseded is None:
                 raise
+            locked = current_managed_write_identity()
+            if locked is not None:
+                # A write request holds the lock of the directory it opened. If the path
+                # now holds another one, the retry would open it (and the request could
+                # then create a collection or apply settings there) under a lock it does
+                # not hold: refuse, and leave the handoff to a request outside the scope.
+                try:
+                    locked.verify()
+                except PalaceIdentityError:
+                    _client_cache = None
+                    _collection_cache = None
+                    _superseded_client = superseded
+                    raise
             # A replacement directory took the palace path. The backend refuses to open it
             # while a handle on the old directory's system is open, and the MCP cache owns
             # one: give it back, then open once more. Any other owner still refuses.
             _client_cache = None
             _collection_cache = None
+            _superseded_client = None
             ChromaBackend._release_superseded_client(superseded)
             superseded = None
             # The capacity verdict above may describe a directory other than the one the
@@ -699,6 +718,7 @@ def _get_client_locked():
         _record_palace_db_identity()
         # Same directory: the new client already holds its own reference, so giving the
         # replaced one back cannot stop the shared system under a caller.
+        _superseded_client = None
         if superseded is not client:
             ChromaBackend._release_superseded_client(superseded)
     return _client_cache
@@ -1985,6 +2005,7 @@ def tool_reconnect():
     """
     global \
         _client_cache, \
+        _superseded_client, \
         _collection_cache, \
         _palace_db_inode, \
         _palace_db_mtime, \
@@ -2000,6 +2021,8 @@ def tool_reconnect():
         _palace_db_inode = 0
         _palace_db_mtime = 0.0
         ChromaBackend._release_superseded_client(released)
+        pending, _superseded_client = _superseded_client, None
+        ChromaBackend._release_superseded_client(pending)
     # Force probe re-run on next _get_client by clearing the flag now;
     # _refresh_vector_disabled_flag will re-set it if the divergence
     # still applies after the reconnect.

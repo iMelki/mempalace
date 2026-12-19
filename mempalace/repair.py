@@ -69,9 +69,13 @@ def _append_jsonl(path: str, payload: dict[str, Any]) -> None:
 
 
 def _is_within(path: str, root: str) -> bool:
-    """True when ``path`` is ``root`` or lies under it (lexically, after normalizing)."""
-    path = os.path.normcase(os.path.abspath(path))
-    root = os.path.normcase(os.path.abspath(root))
+    """True when ``path`` is ``root`` or lies under it, after resolving symlinks.
+
+    Both sides are resolved first, so an artifact directory reached through a symlink
+    (or a palace path that is itself an alias) is judged by where it really lands.
+    """
+    path = os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+    root = os.path.normcase(os.path.realpath(os.path.expanduser(root)))
     try:
         return os.path.commonpath([path, root]) == root
     except ValueError:  # different drives on Windows

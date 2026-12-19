@@ -266,3 +266,17 @@ def test_replay_still_writes_an_outside_artifact_dir_when_the_palace_is_replaced
         assert '"snapshot-failed"' in f.read()
     with open(result["events_log"], encoding="utf-8") as f:
         assert f.read().splitlines()[-1].count('"failed"') == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink") or os.name == "nt", reason="POSIX symlinks")
+def test_replay_writes_no_artifacts_through_a_symlink_into_the_replacement(tmp_path, monkeypatch):
+    alias = tmp_path / "alias"
+    os.symlink(str(tmp_path / "palace"), str(alias))  # dangling until the palace is seeded
+    palace, _backend, result = _replay_with_replacement(
+        tmp_path, monkeypatch, during="confirmation", artifact_dir=str(alias / "run")
+    )
+
+    assert result["reason"] == "snapshot-failed"
+    assert result["result_json"] is None
+    assert result["events_log"] is None
+    assert os.listdir(palace) == []  # nothing reached the replacement through the alias

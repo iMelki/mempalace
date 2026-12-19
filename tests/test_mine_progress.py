@@ -792,3 +792,155 @@ def test_failed_entry_sync_leaves_a_directory_that_is_no_longer_empty(tmp_path, 
     with pytest.raises(MineProgressError):
         MineProgressJournal(base / "new" / "deeper" / "progress.jsonl", manifest=manifest)
     assert (base / "new" / "deeper" / "other.txt").read_text() == "not ours to delete"
+
+
+def test_progress_init_rejects_an_ancestor_that_is_a_regular_file(tmp_path):
+    manifest = _one_file_manifest(tmp_path)
+    base = tmp_path.resolve()
+    (base / "plain-file").write_text("not a directory")
+
+    with pytest.raises(MineProgressError, match="non-directory"):
+        MineProgressJournal(base / "plain-file" / "progress.jsonl", manifest=manifest)
+    with pytest.raises(MineProgressError, match="non-directory"):
+        MineProgressJournal(base / "plain-file" / "deeper" / "progress.jsonl", manifest=manifest)
+    assert (base / "plain-file").read_text() == "not a directory"
+
+
+def test_progress_syncs_an_entry_that_another_process_created_first(tmp_path, monkeypatch):
+    import mempalace.mine_progress as mine_progress
+
+    manifest = _one_file_manifest(tmp_path)
+    base = tmp_path.resolve()
+    raced = base / "shared"
+    real_mkdir = os.mkdir
+
+    def lose_the_race(path, *args, **kwargs):
+        if Path(path) == raced:
+            real_mkdir(path, *args, **kwargs)  # the other run gets there first
+            raise FileExistsError(17, "File exists", str(path))
+        return real_mkdir(path, *args, **kwargs)
+
+    synced = []
+    real_sync = mine_progress._fsync_directory
+    monkeypatch.setattr(mine_progress.os, "mkdir", lose_the_race)
+    monkeypatch.setattr(
+        mine_progress, "_fsync_directory", lambda path: synced.append(Path(path)) or real_sync(path)
+    )
+
+    MineProgressJournal(raced / "mine" / "progress.jsonl", manifest=manifest)
+    assert synced == [base, raced]  # the raced entry is synced too, outermost first
+    assert not list(raced.rglob(mine_progress._ENTRY_SYNC_PENDING))
+
+
+def test_failed_sync_never_removes_a_directory_another_process_created(tmp_path, monkeypatch):
+    import mempalace.mine_progress as mine_progress
+
+    manifest = _one_file_manifest(tmp_path)
+    base = tmp_path.resolve()
+    raced = base / "shared"
+    real_mkdir = os.mkdir
+
+    def lose_the_race(path, *args, **kwargs):
+        if Path(path) == raced:
+            real_mkdir(path, *args, **kwargs)
+            raise FileExistsError(17, "File exists", str(path))
+        return real_mkdir(path, *args, **kwargs)
+
+    def sync_fails(path):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(mine_progress.os, "mkdir", lose_the_race)
+    monkeypatch.setattr(mine_progress, "_fsync_directory", sync_fails)
+
+    with pytest.raises(MineProgressError, match="could not be made durable"):
+        MineProgressJournal(raced / "mine" / "progress.jsonl", manifest=manifest)
+    assert raced.is_dir()  # not ours to remove
+    assert not (raced / "mine").exists()  # ours, and empty: removed
+
+
+def test_retained_directory_entry_is_synced_on_the_next_attempt(tmp_path, monkeypatch):
+    import mempalace.mine_progress as mine_progress
+
+    manifest = _one_file_manifest(tmp_path)
+    base = tmp_path.resolve()
+    target = base / "new" / "deeper" / "progress.jsonl"
+
+    def someone_writes_then_sync_fails(path):
+        (base / "new" / "deeper" / "other.txt").write_text("not ours to delete")
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(mine_progress, "_fsync_directory", someone_writes_then_sync_fails)
+    with pytest.raises(MineProgressError):
+        MineProgressJournal(target, manifest=manifest)
+    assert (base / "new" / "deeper").is_dir()  # kept: cleanup could not remove it
+
+    synced = []
+    monkeypatch.undo()
+    real_sync = mine_progress._fsync_directory
+    monkeypatch.setattr(
+        mine_progress, "_fsync_directory", lambda path: synced.append(Path(path)) or real_sync(path)
+    )
+    MineProgressJournal(target, manifest=manifest)
+    assert synced == [base, base / "new"]  # the retained entries are synced before acceptance
+    assert not list(base.rglob(mine_progress._ENTRY_SYNC_PENDING))
+
+    synced.clear()
+    MineProgressJournal(target, manifest=manifest)
+    assert synced == []  # once synced, nothing is pending
+
+
+def _verified_receipt():
+    return {"receipt_id": str(uuid.uuid4()), "state": "COMPLETE", "disposition": "WRITE"}
+
+
+def test_append_retry_finishes_the_journal_entry_sync_before_accepting(tmp_path, monkeypatch):
+    import mempalace.mine_progress as mine_progress
+
+    manifest = _one_file_manifest(tmp_path)
+    base = tmp_path.resolve()
+    path = base / "progress" / "progress.jsonl"
+    journal = MineProgressJournal(path, manifest=manifest)
+    real_sync = mine_progress._fsync_directory
+    synced = []
+
+    def fail_once(directory):
+        synced.append(Path(directory))
+        if len(synced) == 1:
+            raise OSError(5, "Input/output error")
+        real_sync(directory)
+
+    monkeypatch.setattr(mine_progress, "_fsync_directory", fail_once)
+    append = dict(
+        source_index=0,
+        source_identity="hmac-sha256:" + "a" * 64,
+        receipt=_verified_receipt(),
+        represented_count=1,
+    )
+    with pytest.raises(MineProgressError, match="could not be made durable"):
+        journal.append_verified(**append)
+    assert path.exists()  # the record was written; only its entry sync failed
+
+    result = journal.append_verified(**append)
+    assert result["status"] == "already-recorded"
+    assert synced == [path.parent, path.parent]  # the retry repeated the sync first
+
+
+def test_new_journal_instance_syncs_an_existing_journal_entry(tmp_path, monkeypatch):
+    import mempalace.mine_progress as mine_progress
+
+    manifest = _one_file_manifest(tmp_path)
+    base = tmp_path.resolve()
+    path = base / "progress" / "progress.jsonl"
+    MineProgressJournal(path, manifest=manifest).append_verified(
+        source_index=0,
+        source_identity="hmac-sha256:" + "b" * 64,
+        receipt=_verified_receipt(),
+        represented_count=1,
+    )
+
+    def sync_fails(directory):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(mine_progress, "_fsync_directory", sync_fails)
+    with pytest.raises(MineProgressError, match="could not be made durable"):
+        MineProgressJournal(path, manifest=manifest)  # never accepted while unsynced
