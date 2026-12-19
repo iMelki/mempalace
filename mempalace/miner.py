@@ -38,7 +38,7 @@ from .mine_exclusions import (
     load_variant_settings,
     read_project_config,
 )
-from .palace_identity import PalaceIdentity, capture_palace_identity
+from .palace_identity import PalaceIdentity, PalaceIdentityError, capture_palace_identity
 from .receipt_verifier import ReceiptVerificationError, verify_receipt
 from .mine_progress import (
     MineManifestDrift,
@@ -118,6 +118,9 @@ MIN_CHUNK_SIZE = 50  # skip tiny chunks
 DRAWER_UPSERT_BATCH_SIZE = 1000
 MAX_FILE_SIZE = 500 * 1024 * 1024  # 500 MB — skip files larger than this.
 MINE_LOCK_CONFLICT_EXIT_CODE = 75
+# A run that kept going past sources it could not mine. Same "incomplete" code the
+# sweep command uses for committed-but-unverified work.
+MINE_PARTIAL_EXIT_CODE = 3
 # Long Claude Code sessions and large transcript exports routinely exceed
 # 10 MB. The cap exists as a defensive rail against pathological binary
 # files, not as a limit on legitimate text. Per-drawer size is bounded
@@ -916,7 +919,7 @@ def add_drawer(
     """
     identity = getattr(getattr(collection, "_origin", None), "identity", None)
     if not isinstance(identity, PalaceIdentity):
-        raise ValueError(
+        raise PalaceIdentityError(
             "add_drawer refused: the collection has no verifiable palace origin. Pass a "
             "collection returned by get_collection()."
         )
@@ -1136,9 +1139,24 @@ def legacy_unreadable_report_lines(receipt_store: Optional[ReceiptStore]) -> lis
         return []
     return [
         f"  Legacy receipts: legacy-receipt-unreadable for {len(flagged)} source(s).",
-        "    A legacy receipt event blocked on read; those sources were treated as not "
-        "complete (re-mined, fail closed per source).",
+        "    A legacy receipt event blocked on read during this run; each such source was "
+        "treated as not complete (fail closed per source).",
     ]
+
+
+def _print_mine_counts(
+    files_processed: int, files_skipped: int, sources_not_mined: int, total_drawers: int
+) -> None:
+    """Headline counts of a finished mine; a run that skipped sources says it is partial."""
+    if sources_not_mined:
+        print(f"  Done (partial): {sources_not_mined} source(s) were not mined.")
+    else:
+        print("  Done.")
+    print(f"  Files processed: {files_processed - files_skipped}")
+    print(f"  Files skipped (already filed): {files_skipped}")
+    if sources_not_mined:
+        print(f"  Sources not mined (legacy-receipt-unreadable): {sources_not_mined}")
+    print(f"  Drawers filed: {total_drawers}")
 
 
 def _report_if_legacy_unreadable(
@@ -2461,6 +2479,7 @@ def _mine_impl(
     total_drawers = 0
     files_skipped = 0
     files_processed = 0
+    sources_not_mined = 0
     last_file = None
     room_counts = defaultdict(int)
 
@@ -2497,6 +2516,7 @@ def _mine_impl(
                     f"  ! [{display_index:4}/{len(files)}] source-index:{source_index} "
                     "legacy-receipt-unreadable (source not mined; fails closed)"
                 )
+                sources_not_mined += 1
                 continue
             files_processed += 1
             last_file = filepath.name
@@ -2552,10 +2572,7 @@ def _mine_impl(
                 )
 
         print(f"\n{'=' * 55}")
-        print("  Done.")
-        print(f"  Files processed: {files_processed - files_skipped}")
-        print(f"  Files skipped (already filed): {files_skipped}")
-        print(f"  Drawers filed: {total_drawers}")
+        _print_mine_counts(files_processed, files_skipped, sources_not_mined, total_drawers)
         for line in legacy_unreadable_report_lines(receipt_store):
             print(line)
         print("\n  By room:")
@@ -2563,6 +2580,13 @@ def _mine_impl(
             print(f"    {room:20} {count} files")
         print('\n  Next: mempalace search "what you\'re looking for"')
         print(f"{'=' * 55}\n")
+        return {
+            "files_processed": files_processed - files_skipped,
+            "files_skipped": files_skipped,
+            "drawers_filed": total_drawers,
+            "sources_not_mined": sources_not_mined,
+            "partial": bool(sources_not_mined),
+        }
     except KeyboardInterrupt:
         # Idempotent re-mine: deterministic drawer IDs mean already-filed
         # drawers upsert to the same row on next run, so partial progress

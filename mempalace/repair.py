@@ -30,6 +30,7 @@ Usage (from CLI):
 """
 
 import argparse
+import contextlib
 import json
 import os
 import pickle
@@ -40,6 +41,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 
 from .palace import exit_75_when_write_locked, writes_under_palace_lock
+from .palace_identity import PalaceIdentityError
 
 COLLECTION_NAME = "mempalace_drawers"
 CLOSETS_COLLECTION_NAME = "mempalace_closets"
@@ -64,6 +66,20 @@ def _append_jsonl(path: str, payload: dict[str, Any]) -> None:
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(payload, sort_keys=True))
         f.write("\n")
+
+
+def _is_within(path: str, root: str) -> bool:
+    """True when ``path`` is ``root`` or lies under it, after resolving symlinks.
+
+    Both sides are resolved first, so an artifact directory reached through a symlink
+    (or a palace path that is itself an alias) is judged by where it really lands.
+    """
+    path = os.path.normcase(os.path.realpath(os.path.expanduser(path)))
+    root = os.path.normcase(os.path.realpath(os.path.expanduser(root)))
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:  # different drives on Windows
+        return False
 
 
 def _sqlite_replay_artifact_paths(
@@ -399,8 +415,16 @@ def prune_corrupt(palace_path=None, confirm=False):
 
     from .palace import exclusive_palace_writer
 
-    with exclusive_palace_writer(palace_path, operation="repair prune"):
-        col = _get_chroma_backend_cls()().get_collection(palace_path, COLLECTION_NAME)
+    with exclusive_palace_writer(palace_path, operation="repair prune") as identity:
+        # Bind the queue to the locked directory: read it again from that directory's
+        # settled path, and delete through a collection opened on that identity.
+        _verify_locked_identity(identity)
+        with open(os.path.join(identity.path, "corrupt_ids.txt")) as f:
+            locked_ids = [line.strip() for line in f if line.strip()]
+        if locked_ids != bad_ids:
+            print("  corrupt_ids.txt changed under the lock; re-run prune to review it.")
+            return
+        col = _get_chroma_backend_cls()().get_collection(identity, COLLECTION_NAME)
         before = col.count()
         print(f"  Collection size before: {before:,}")
 
@@ -770,8 +794,8 @@ def repair_sqlite_replay(
         return _repair_sqlite_replay(palace_path, **options)
     from .palace import exclusive_palace_writer
 
-    with exclusive_palace_writer(palace_path, operation="repair --mode sqlite-replay"):
-        return _repair_sqlite_replay(palace_path, **options)
+    with exclusive_palace_writer(palace_path, operation="repair --mode sqlite-replay") as identity:
+        return _repair_sqlite_replay(identity.path, locked=identity, **options)
 
 
 def _repair_sqlite_replay(  # noqa: C901
@@ -786,6 +810,7 @@ def _repair_sqlite_replay(  # noqa: C901
     max_batches: Optional[int] = None,
     artifact_dir: Optional[str] = None,
     collection_name: str = COLLECTION_NAME,
+    locked=None,
 ) -> dict[str, Any]:
     """Rebuild the drawers vector index from SQLite metadata rows.
 
@@ -860,6 +885,20 @@ def _repair_sqlite_replay(  # noqa: C901
         events_log = result.get("events_log")
         if events_log:
             _append_jsonl(str(events_log), payload)
+
+    def identity_lost() -> None:
+        # The locked directory no longer holds the path: whatever is there now is another
+        # palace. Artifacts kept under the palace path would land in it, so stop writing
+        # them; the events stay in the returned result. An artifact dir outside the
+        # palace is not affected.
+        artifacts = result.get("artifact_dir")
+        if artifacts and _is_within(str(artifacts), palace_path):
+            result["result_json"] = None
+            result["events_log"] = None
+            result["warnings"].append(
+                "palace directory was replaced during confirmation; "
+                "no artifacts were written to the replacement"
+            )
 
     def finish(
         status: str,
@@ -1030,6 +1069,13 @@ def _repair_sqlite_replay(  # noqa: C901
         result["backup_note"] = warning
         print(f"  Warning: {warning}.")
     try:
+        _verify_locked_identity(locked)
+    except PalaceIdentityError as exc:
+        identity_lost()
+        print(f"  ERROR creating source snapshot: {exc}")
+        event("failed", reason="snapshot-failed", error=str(exc))
+        return finish("failed", reason="snapshot-failed", aborted=True, error=str(exc))
+    try:
         shutil.copy2(db_path, source_db)
     except Exception as exc:
         print(f"  ERROR creating source snapshot: {exc}")
@@ -1041,9 +1087,19 @@ def _repair_sqlite_replay(  # noqa: C901
 
     _close_chroma_handles(palace_path)
     backend = _get_chroma_backend_cls()()
+    # Under the lock the backend opens the locked identity, never the path again.
+    target = locked if locked is not None else palace_path
     print("  Rebuilding collection from SQLite snapshot...")
     try:
-        backend.delete_collection(palace_path, collection_name)
+        _verify_locked_identity(locked)
+    except PalaceIdentityError as exc:
+        identity_lost()
+        print(f"  ERROR deleting collection: {exc}")
+        print("  No replay performed; the palace path now holds another directory.")
+        event("failed", reason="delete-failed", error=str(exc))
+        return finish("failed", reason="delete-failed", aborted=True, error=str(exc))
+    try:
+        backend.delete_collection(target, collection_name)
     except Exception as exc:
         print(f"  ERROR deleting collection: {exc}")
         print("  No replay performed; source snapshot is intact.")
@@ -1053,7 +1109,7 @@ def _repair_sqlite_replay(  # noqa: C901
     event("collection-deleted")
 
     try:
-        new_col = backend.create_collection(palace_path, collection_name)
+        new_col = backend.create_collection(target, collection_name)
     except Exception as exc:
         result["partial_live_collection"] = True
         result["live_collection_state"] = "absent-or-partial"
@@ -1146,11 +1202,11 @@ def rebuild_index(palace_path=None, confirm_truncation_ok: bool = False):
         return
     from .palace import exclusive_palace_writer
 
-    with exclusive_palace_writer(palace_path, operation="repair rebuild"):
-        return _rebuild_index(palace_path, confirm_truncation_ok)
+    with exclusive_palace_writer(palace_path, operation="repair rebuild") as identity:
+        return _rebuild_index(identity.path, confirm_truncation_ok, locked=identity)
 
 
-def _rebuild_index(palace_path, confirm_truncation_ok: bool = False):
+def _rebuild_index(palace_path, confirm_truncation_ok: bool = False, locked=None):
     """Rebuild the HNSW index from scratch.
 
     1. Extract all drawers via ChromaDB get()
@@ -1176,8 +1232,10 @@ def _rebuild_index(palace_path, confirm_truncation_ok: bool = False):
     print(f"  Palace: {palace_path}")
 
     backend = _get_chroma_backend_cls()()
+    # Under the lock every open uses the locked identity, never the path again.
+    target = locked if locked is not None else palace_path
     try:
-        col = backend.get_collection(palace_path, COLLECTION_NAME)
+        col = backend.get_collection(target, COLLECTION_NAME)
         total = col.count()
     except Exception as e:
         print(f"  Error reading palace: {e}")
@@ -1220,6 +1278,7 @@ def _rebuild_index(palace_path, confirm_truncation_ok: bool = False):
     # Back up ONLY the SQLite database, not the bloated HNSW files
     sqlite_path = os.path.join(palace_path, "chroma.sqlite3")
     backup_path = sqlite_path + ".backup"
+    _verify_locked_identity(locked)
     if os.path.exists(sqlite_path):
         print(f"  Backing up chroma.sqlite3 ({os.path.getsize(sqlite_path) / 1e6:.0f} MB)...")
         shutil.copy2(sqlite_path, backup_path)
@@ -1227,8 +1286,9 @@ def _rebuild_index(palace_path, confirm_truncation_ok: bool = False):
 
     # Rebuild with correct HNSW settings
     print("  Rebuilding collection with hnsw:space=cosine...")
-    backend.delete_collection(palace_path, COLLECTION_NAME)
-    new_col = backend.create_collection(palace_path, COLLECTION_NAME)
+    _verify_locked_identity(locked)
+    backend.delete_collection(target, COLLECTION_NAME)
+    new_col = backend.create_collection(target, COLLECTION_NAME)
 
     filed = 0
     try:
@@ -1244,7 +1304,8 @@ def _rebuild_index(palace_path, confirm_truncation_ok: bool = False):
         print(f"  Only {filed}/{len(all_ids)} drawers were re-filed.")
         if os.path.exists(backup_path):
             print(f"  Restoring from backup: {backup_path}")
-            backend.delete_collection(palace_path, COLLECTION_NAME)
+            _verify_locked_identity(locked)
+            backend.delete_collection(target, COLLECTION_NAME)
             shutil.copy2(backup_path, sqlite_path)
             print("  Backup restored. Palace is back to pre-repair state.")
         else:
@@ -1385,6 +1446,12 @@ def status(palace_path=None, *, as_json=False, artifact_dir=None) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _verify_locked_identity(identity) -> None:
+    """Refuse a path-based mutation when the locked directory is no longer at its path."""
+    if identity is not None:
+        identity.verify(for_write=True)
+
+
 def _close_chroma_handles(palace_path: str) -> None:
     """Drop ChromaBackend + chromadb singleton caches so OS mmap handles release."""
     import gc
@@ -1426,7 +1493,7 @@ def _detect_poisoned_max_seq_ids(
     If ``segment`` is given, the detection is restricted to that segment id
     (still only returning it if it actually exceeds the threshold).
     """
-    with sqlite3.connect(db_path) as conn:
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
         if segment is not None:
             rows = conn.execute(
                 "SELECT segment_id, seq_id FROM max_seq_id WHERE segment_id = ? AND seq_id > ?",
@@ -1485,7 +1552,7 @@ def _read_sidecar_seq_ids(sidecar_path: str) -> dict[str, int]:
     if not os.path.isfile(sidecar_path):
         raise FileNotFoundError(f"Sidecar database not found: {sidecar_path}")
     out: dict[str, int] = {}
-    with sqlite3.connect(sidecar_path) as conn:
+    with contextlib.closing(sqlite3.connect(sidecar_path)) as conn:
         rows = conn.execute("SELECT segment_id, seq_id, typeof(seq_id) FROM max_seq_id").fetchall()
     for segment_id, seq_id, kind in rows:
         if kind == "blob":
@@ -1520,7 +1587,13 @@ def repair_max_seq_id(
     collection).
     """
     from .migrate import confirm_destructive_action, contains_palace_database
+    from .palace_identity import PalaceIdentity
 
+    # Live calls get the PalaceIdentity the write lock holds (see writes_under_palace_lock):
+    # its settled path is used, and it is verified again before the SQLite mutation.
+    locked = palace_path if isinstance(palace_path, PalaceIdentity) else None
+    if locked is not None:
+        palace_path = locked.path
     palace_path = os.path.abspath(os.path.expanduser(palace_path))
     db_path = os.path.join(palace_path, "chroma.sqlite3")
 
@@ -1565,7 +1638,7 @@ def repair_max_seq_id(
         sidecar_map = _read_sidecar_seq_ids(from_sidecar)
 
     plan: list[tuple[str, int, int]] = []
-    with sqlite3.connect(db_path) as conn:
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
         cur = conn.cursor()
         for seg_id, old_val in poisoned:
             if from_sidecar:
@@ -1602,6 +1675,7 @@ def repair_max_seq_id(
         result["reason"] = "user-aborted"
         return result
 
+    _verify_locked_identity(locked)
     if backup:
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         backup_path = os.path.join(palace_path, f"chroma.sqlite3.max-seq-id-backup-{timestamp}")
@@ -1611,7 +1685,8 @@ def repair_max_seq_id(
 
     _close_chroma_handles(palace_path)
 
-    with sqlite3.connect(db_path) as conn:
+    _verify_locked_identity(locked)
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
         conn.execute("BEGIN")
         try:
             conn.executemany(

@@ -513,13 +513,31 @@ class MineProgressJournal:
         self.recovered_torn_bytes = 0
         self._records_cache: list[dict] | None = None
         self._records_cache_stat: tuple[int, int, int] | None = None
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._entry_sync_pending = False
+        _ensure_durable_directory(self.path.parent)
+        if os.path.lexists(self.path):
+            # An earlier run may have written its first record and then failed to sync
+            # the journal's entry: repeat that sync before any record is accepted.
+            self._entry_sync_pending = True
+            self._finish_pending_entry_sync()
+
+    def _finish_pending_entry_sync(self) -> None:
+        if not self._entry_sync_pending:
+            return
+        try:
+            _fsync_directory(self.path.parent)
+        except OSError as exc:
+            raise MineProgressError(
+                "mine progress journal entry could not be made durable"
+            ) from exc
+        self._entry_sync_pending = False
 
     def verified_prefix(self) -> int:
         return len(self.records())
 
     def records(self) -> list[dict]:
         """Return the validated, hash-chained contiguous progress records."""
+        self._finish_pending_entry_sync()
         if self._records_cache is not None:
             try:
                 current_stat = self.path.stat()
@@ -671,7 +689,8 @@ class MineProgressJournal:
             finally:
                 os.close(fd)
             if created:
-                _fsync_directory(self.path.parent)
+                self._entry_sync_pending = True
+                self._finish_pending_entry_sync()
         except MineProgressError:
             raise
         except OSError as exc:
@@ -814,13 +833,100 @@ def _is_hmac_identity(value: Any) -> bool:
     )
 
 
+_ENTRY_SYNC_PENDING = ".mempalace-entry-sync-pending"
+
+
+def _ensure_durable_directory(directory: Path) -> None:
+    """Create ``directory`` and make every newly created entry durable in its parent.
+
+    A directory created here exists only once its entry in its parent is durable: each
+    new entry is synced, outermost first, before any progress or refresh record is
+    committed inside it. That covers entries another process created first (a lost
+    ``mkdir`` race): they are synced too, but never removed. Each new directory carries
+    a pending-sync marker until every sync has succeeded; a later call that finds a
+    marker in ``directory`` or any ancestor repeats that entry's sync first, so a
+    directory that cleanup could not remove is never accepted unsynced. If a sync fails,
+    only directories this call created itself are removed (innermost first, and only
+    while they hold nothing but the marker). Modes are left as the operator's umask made
+    them, and existing directories are never touched.
+    """
+    missing = []
+    probe = directory
+    while not probe.exists():
+        missing.append(probe)
+        probe = probe.parent
+    if not probe.is_dir():
+        raise MineProgressError("mine progress directory path has a non-directory component")
+    pending = [
+        ancestor
+        for ancestor in (probe, *probe.parents)
+        if os.path.lexists(ancestor / _ENTRY_SYNC_PENDING)
+    ]
+    created: list[Path] = []
+    marked: list[Path] = []
+
+    def mark(new_directory: Path) -> None:
+        fd = os.open(str(new_directory / _ENTRY_SYNC_PENDING), os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(fd)
+        marked.append(new_directory)
+
+    def remove_created() -> None:
+        for new_directory in reversed(created):
+            marker = new_directory / _ENTRY_SYNC_PENDING
+            try:
+                if any(entry != _ENTRY_SYNC_PENDING for entry in os.listdir(new_directory)):
+                    return  # no longer empty: keep it, its marker and its ancestors
+                if new_directory in marked:
+                    os.unlink(marker)
+                os.rmdir(new_directory)
+            except OSError:
+                if new_directory.is_dir() and new_directory in marked:
+                    try:
+                        mark(new_directory)  # still here: keep its sync pending
+                    except OSError:
+                        pass
+                return  # not removable: leave it and its ancestors
+
+    try:
+        for new_directory in reversed(missing):
+            try:
+                os.mkdir(new_directory)
+            except FileExistsError:
+                if not new_directory.is_dir():
+                    raise
+                # Made by someone else first: not ours to remove, but its entry is
+                # still synced below before anything is committed inside it.
+            else:
+                created.append(new_directory)
+            mark(new_directory)
+    except OSError as exc:
+        remove_created()
+        if isinstance(exc, (FileExistsError, NotADirectoryError)):
+            raise MineProgressError(
+                "mine progress directory path has a non-directory component"
+            ) from exc
+        raise
+    to_sync = sorted({*pending, *missing}, key=lambda path: len(path.parts))
+    try:
+        for new_directory in to_sync:
+            _fsync_directory(new_directory.parent)
+    except OSError as exc:
+        remove_created()
+        raise MineProgressError("mine progress directory could not be made durable") from exc
+    for synced_directory in reversed(to_sync):
+        try:
+            os.unlink(synced_directory / _ENTRY_SYNC_PENDING)
+        except OSError:
+            pass  # a leftover marker only repeats a sync that already succeeded
+
+
 def _fsync_directory(path: Path) -> None:
     if os.name == "nt":
+        # Windows cannot open a directory for fsync; NTFS journals the entry itself.
         return
-    try:
-        fd = os.open(str(path), os.O_RDONLY)
-    except OSError:
-        return
+    # On POSIX an unopenable parent means its entry cannot be made durable: let the
+    # error reach the caller instead of quietly skipping the sync.
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         os.fsync(fd)
     finally:

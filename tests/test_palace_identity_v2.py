@@ -701,3 +701,119 @@ def test_compress_refuses_to_write_closets_when_the_directory_is_replaced_after_
         cmd_compress(args)
 
     assert created == [] and upserted == []  # nothing was written into the other palace
+
+
+def test_a_failed_last_close_poisons_the_path_although_the_registry_is_empty(
+    backends, tmp_path, monkeypatch
+):
+    # ChromaDB removes the registry entry before stop() on the last close. A stop() that
+    # fails there must not leave the path looking free for the next open.
+    palace = tmp_path / "palace"
+    backend = backends()
+    backend.get_collection(str(palace), "drawers", create=True)
+    path = _live_path(palace)
+    system = SharedSystemClient._identifier_to_system[path]
+    real_stop = system.stop
+
+    def failing_stop():
+        raise RuntimeError("teardown failed")
+
+    monkeypatch.setattr(system, "stop", failing_stop)
+    try:
+        with pytest.raises(RuntimeError, match="teardown failed"):
+            backend.close_palace(str(palace))
+        assert path not in SharedSystemClient._identifier_to_system  # registry looks free
+        assert chroma_module._POISONED_PATHS[path] == "RuntimeError"
+        built = []
+        real = chromadb.PersistentClient
+        monkeypatch.setattr(
+            chromadb, "PersistentClient", lambda **kw: built.append(kw) or real(**kw)
+        )
+        with pytest.raises(PalaceIdentityError, match="stays refused"):
+            backends().get_collection(str(palace), "drawers", create=True)
+        assert built == []
+    finally:
+        real_stop()
+
+
+def test_a_successful_last_close_forgets_the_path_record(backends, tmp_path):
+    palace = tmp_path / "palace"
+    backend = backends()
+    backend.get_collection(str(palace), "drawers", create=True)
+    path = _live_path(palace)
+    assert path in chroma_module._PATH_BOUND_KEYS
+
+    backend.close_palace(str(palace))
+
+    assert path not in SharedSystemClient._identifier_to_system
+    assert path not in chroma_module._PATH_BOUND_KEYS  # no stopped system kept alive
+    assert path not in chroma_module._POISONED_PATHS
+
+
+def test_closing_one_of_two_sharing_clients_keeps_the_path_record(backends, tmp_path):
+    palace = tmp_path / "palace"
+    first, second = backends(), backends()
+    first.get_collection(str(palace), "drawers", create=True)
+    second.get_collection(str(palace), "drawers", create=True)
+    path = _live_path(palace)
+
+    first.close_palace(str(palace))
+
+    assert path in SharedSystemClient._identifier_to_system
+    assert chroma_module._PATH_BOUND_KEYS[path][1] is SharedSystemClient._identifier_to_system[path]
+
+
+def test_create_refuses_an_inode_zero_directory_before_changing_its_mode(
+    backends, tmp_path, monkeypatch
+):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    palace.chmod(0o755)
+    real = os.stat(palace)
+    no_inode = os.stat_result((real.st_mode, 0, *tuple(real)[2:10]))
+    monkeypatch.setattr(
+        chroma_module,
+        "_capture_for_open",
+        lambda _path: PalaceIdentity(path=str(palace), stat_result=no_inode),
+    )
+    chmods = []
+    real_chmod = os.chmod
+    monkeypatch.setattr(
+        chroma_module.os, "chmod", lambda p, m, *a, **k: chmods.append(p) or real_chmod(p, m)
+    )
+
+    with pytest.raises(PalaceIdentityError, match="no stable file identity"):
+        backends().get_collection(str(palace), "drawers", create=True)
+
+    assert chmods == []
+    if os.name != "nt":
+        assert palace.stat().st_mode & 0o777 == 0o755
+
+
+def test_a_close_holds_the_path_lock_until_its_record_cleanup_is_done(
+    backends, tmp_path, monkeypatch
+):
+    # Another open of the same path must not record a fresh system between the final close
+    # and the cleanup of the dead record, or the cleanup could drop that fresh record.
+    import mempalace.native_lifecycle as lifecycle
+
+    palace = tmp_path / "palace"
+    backend = backends()
+    backend.get_collection(str(palace), "drawers", create=True)
+    path = _live_path(palace)
+    real_close = lifecycle.close_chroma_client
+    seen = []
+
+    def close_then_probe(client, **kwargs):
+        result = real_close(client, **kwargs)
+        lock = chroma_module._path_bound_lock(path)
+        probe = threading.Thread(target=lambda: seen.append(lock.acquire(blocking=False)))
+        probe.start()
+        probe.join()
+        return result
+
+    monkeypatch.setattr(lifecycle, "close_chroma_client", close_then_probe)
+    backend.close_palace(str(palace))
+
+    assert seen == [False]  # another thread could not take the path between the two steps
+    assert path not in chroma_module._PATH_BOUND_KEYS

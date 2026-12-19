@@ -2,6 +2,7 @@
 
 import os
 import json
+import shutil
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -12,13 +13,31 @@ import pytest
 from mempalace import backup_snapshot as snapshot
 
 
+_NATIVE_IDENTITY = pytest.mark.native_identity
+_NEEDS_PWSH = pytest.mark.skipif(
+    shutil.which("pwsh") is None,
+    reason="native identity needs PowerShell 7 (pwsh), which .[dev] does not install",
+)
+_FIXED_WINDOWS_IDENTITY = {
+    "leaseSchemaVersion": 1,
+    "ownerPid": os.getpid(),
+    "ownerProcessStartedAtUtc": "2026-10-09T00:00:00.0000001Z",
+    "bootId": "2026-10-08T00:00:00.0000000Z",
+}
+
+
 @pytest.fixture(autouse=True)
-def fixture_lock(monkeypatch):
+def fixture_lock(monkeypatch, request):
     @contextmanager
     def lock(_):
         yield
 
     monkeypatch.setattr(snapshot, "mine_palace_lock", lock)
+    # Lifecycle tests are about the marker's custody, not the owner identity. On Windows
+    # the real identity shells out to pwsh, so it is fixed here; tests marked
+    # ``native_identity`` keep the real one and run only where pwsh exists.
+    if os.name == "nt" and request.node.get_closest_marker("native_identity") is None:
+        monkeypatch.setattr(snapshot, "maintenance_owner_identity", lambda: _FIXED_WINDOWS_IDENTITY)
 
 
 @pytest.mark.parametrize(
@@ -41,6 +60,8 @@ def test_every_catchable_exit_retains_owned_release(tmp_path, failure):
     assert released[0].read_bytes() == payload
 
 
+@_NATIVE_IDENTITY
+@_NEEDS_PWSH
 def test_snapshot_marker_has_canonical_owner_identity(tmp_path):
     if os.name != "nt":
         pytest.skip("normal MemSys maintenance contract is Windows-only")
@@ -225,6 +246,8 @@ def test_publication_failure_after_link_retains_exact_object(tmp_path, monkeypat
     assert len(list(tmp_path.glob(".maintenance.released-*"))) == 1
 
 
+@_NATIVE_IDENTITY
+@_NEEDS_PWSH
 def test_abrupt_exit_is_stale_in_actual_shared_reader(tmp_path):
     if os.name != "nt":
         pytest.skip("native Windows identity contract")

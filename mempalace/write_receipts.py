@@ -217,6 +217,12 @@ def managed_write_scope(
             _MANAGED_WRITE_SCOPE.reset(token)
 
 
+def current_managed_write_identity() -> Optional[PalaceIdentity]:
+    """The identity locked by the managed write scope active in this context, if any."""
+    scope = _MANAGED_WRITE_SCOPE.get()
+    return scope.identity if scope is not None else None
+
+
 def _identity_of(palace_path) -> Optional[PalaceIdentity]:
     """The palace's identity, or None when it does not exist yet."""
     if isinstance(palace_path, PalaceIdentity):
@@ -848,7 +854,12 @@ class ReceiptStore:
         return {key: dict(value) for key, value in self._legacy_unreadable.items()}
 
     def _note_legacy_unreadable(self, source_identity: str, path: Path) -> None:
-        """Mark one source ``legacy-receipt-unreadable`` in memory and in the journal."""
+        """Mark one source ``legacy-receipt-unreadable`` for this process.
+
+        Kept in memory only. The read that timed out may be on a filesystem that is
+        still blocked, so a marker write (and its ``fsync``) on the same journal could
+        block this caller too; and the read-only lookup must not change the journal.
+        """
         if source_identity in self._legacy_unreadable:
             return
         try:
@@ -867,16 +878,6 @@ class ReceiptStore:
             "legacy receipt event blocked on read; source treated as not complete (%s)",
             _LEGACY_UNREADABLE_STATUS,
         )
-        marker = (
-            self.events_dir
-            / _digest_value(source_identity)
-            / "legacy-unreadable"
-            / f"{legacy_ref.removeprefix('sha256:')[:32]}-{_LEGACY_UNREADABLE_STATUS}.json"
-        )
-        try:
-            _atomic_write_json(marker, record, immutable=True)
-        except Exception:  # noqa: BLE001 - the journal marker is diagnostic, never fatal
-            _LOGGER.warning("could not write the %s journal marker", _LEGACY_UNREADABLE_STATUS)
 
     def invalidations_for(self, receipt_id: str) -> list[dict]:
         """Read every durable invalidation record for a receipt."""
@@ -3119,11 +3120,30 @@ def _purge_progress_path(recovery_path: Path, collection_name: str) -> Path:
 
 
 def _touch_marker(path: Path, receipt_id: str) -> bool:
+    """Write a purge marker and prove it durable (file and parent entry synced)."""
+    data = receipt_id.encode("utf-8")
     try:
-        path.write_text(receipt_id, encoding="utf-8")
-        return path.read_text(encoding="utf-8") == receipt_id
+        with open(path, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _sync_published_parent(path.parent)
+        return path.read_bytes() == data
     except OSError:
         return False
+
+
+def _publish_purge_state_json(path: Path, record: Mapping[str, Any]) -> None:
+    """Publish one purge-state record through the durable path and check its proof.
+
+    Purge state authorizes deletes and later restores. A plain replace whose parent
+    ``fsync`` fails only logs a warning and returns, so after a power loss recovery
+    could see an older or missing record for a row this purge already deleted.
+    """
+    proof = _atomic_write_json(
+        path, record, immutable=False, durable=True, durability_anchor=path.parent
+    )
+    _validate_durable_publication_proof(path, record, proof)
 
 
 def _mark_purge_unverified(recovery_path: Path, receipt_id: str) -> None:
@@ -3193,7 +3213,7 @@ def _write_purge_entry(
                 "source_identity": source_identity,
                 "collections": collections,
             }
-            _atomic_write_json(path, record, immutable=False)
+            _publish_purge_state_json(path, record)
             status, stored = _read_purge_record(
                 path, receipt_id=receipt_id, source_identity=source_identity
             )
@@ -3222,10 +3242,8 @@ def _write_purge_progress(
         "started": started,
     }
     try:
-        _atomic_write_json(
-            _purge_progress_path(recovery_path, collection_name), record, immutable=False
-        )
-    except Exception:  # noqa: BLE001
+        _publish_purge_state_json(_purge_progress_path(recovery_path, collection_name), record)
+    except Exception:  # noqa: BLE001 - an unproven write refuses the delete
         _mark_purge_unverified(recovery_path, receipt_id)
         return False
     return True
@@ -3379,7 +3397,7 @@ def _store_hold_collections(
         "collections": dict(collections),
         "recorded_at": datetime.now(timezone.utc).isoformat(),
     }
-    _atomic_write_json(path, record, immutable=False)
+    _publish_purge_state_json(path, record)
 
 
 def _publish_purge_hold(
@@ -3685,21 +3703,24 @@ def _purge_validated_rows(
             planned.append((expected, where))
     if held:
         _publish_purge_hold(capability, held)
+    # Zero progress is published before the plan. A hard exit between the two then
+    # leaves the explicit empty ``started`` entry (restore nothing) rather than a
+    # ``planned`` entry with no progress file, which recovery must refuse.
     if forward and not (
-        _write_purge_entry(
+        _write_purge_progress(
+            capability.recovery_path,
+            receipt_id=capability.receipt_id,
+            source_identity=capability.source_identity,
+            collection_name=capability.collection_name,
+            started=0,
+        )
+        and _write_purge_entry(
             capability.recovery_path,
             receipt_id=capability.receipt_id,
             source_identity=capability.source_identity,
             collection_name=capability.collection_name,
             state="planned",
             planned=[row.item_id for row, _ in planned],
-        )
-        and _write_purge_progress(
-            capability.recovery_path,
-            receipt_id=capability.receipt_id,
-            source_identity=capability.source_identity,
-            collection_name=capability.collection_name,
-            started=0,
         )
     ):
         raise ReceiptRecoveryError("could not record the purge plan; nothing was deleted")
@@ -3708,17 +3729,20 @@ def _purge_validated_rows(
     attempted: list[_ValidatedCollectionRow] = []
     try:
         for expected, where in planned:
-            attempted.append(expected)
             if forward and not _write_purge_progress(
                 capability.recovery_path,
                 receipt_id=capability.receipt_id,
                 source_identity=capability.source_identity,
                 collection_name=capability.collection_name,
-                started=len(attempted),
+                started=len(attempted) + 1,
             ):
                 raise ReceiptRecoveryError(
                     "could not record the delete attempt; the row was not deleted"
                 )
+            # Listed only once its delete is about to be sent: a row whose progress write
+            # failed was never deleted here, so the failure path must not reinsert it. It
+            # stays listed if the delete raises, because that call may have removed it.
+            attempted.append(expected)
             _delete_collection_row_by_id(collection, {"ids": [expected.item_id], "where": where})
             survivor = _collection_rows_for_ids(collection, [expected.item_id], require_all=False)
             if expected.item_id in survivor:

@@ -128,6 +128,10 @@ def test_snapshot_marker_matches_shared_lease_parser(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Actual Windows native process/boot smoke")
+@pytest.mark.skipif(
+    shutil.which("pwsh") is None,
+    reason="native smoke needs PowerShell 7 (pwsh), which .[dev] does not install",
+)
 def test_actual_windows_identity_matches_powershell_process_and_boot():
     identity = maintenance_identity.maintenance_owner_identity()
     script = (

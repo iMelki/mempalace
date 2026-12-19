@@ -17,6 +17,45 @@
   opening the same directory through `ChromaBackend` is refused while it is open. Use
   `ChromaBackend.make_client` or close the raw client first.
 
+## Unreleased — PR #103 review follow-ups
+
+- Purge state (record, progress, hold, markers) is published through the durable path and
+  its proof is required before a delete; zero progress is written before the plan, and a
+  row counts as attempted only once its progress record is written.
+- A legacy receipt read timeout is flagged in memory only; no journal write on that path.
+- `mempalace mine` reports sources skipped for an unreadable legacy receipt as not mined
+  and exits `3` (partial run).
+- The refresh journal no longer changes the progress directory's mode.
+- A Chroma close whose `stop()` fails refuses the path until restart; MCP gives back its
+  cached client before reopening a replacement directory, and `reconnect` closes it.
+- dedup, repair max-seq-id, prune, replay and rebuild act on the `PalaceIdentity` their
+  write lock holds, and verify it before path-based mutations.
+- `repair --mode max-seq-id` closes its SQLite connections instead of leaving them open
+  through the confirmation prompt (on Windows they kept the palace directory pinned).
+- Windows test runs no longer need `pwsh` unless the native identity smoke tests run.
+- A Chroma close and its path-record cleanup run under the path lock, so a concurrent
+  open's fresh record is never dropped.
+- The refresh journal refuses a symlinked `.refresh` sidecar before any mode change, and a
+  newly created `--progress-jsonl` directory has its entry synced in its parent.
+- MCP re-runs the HNSW capacity check before retrying an open refused for identity.
+- A new `--progress-jsonl` directory whose parent cannot be opened for sync (POSIX) now
+  fails with `MineProgressError` instead of skipping the sync; Windows still skips it.
+- If syncing a new progress directory entry fails, the empty directories that run created
+  are removed again, so a retry repeats the sync; existing directories are left as they are.
+- `repair --mode sqlite-replay` writes no `events.jsonl` or `result.json` under the palace
+  path once the locked directory was found replaced; an artifact dir outside it still gets them.
+- Progress directory setup refuses a path whose existing part is a regular file, syncs an
+  entry that another process created first (without ever removing it), and marks each new
+  directory until its entry is synced, so a directory cleanup could not remove is synced on
+  the next attempt before anything is accepted.
+- A progress journal whose first record was written but whose entry sync failed is synced
+  again before that record is accepted (same journal or a new run).
+- Replay artifact dirs are judged after resolving symlinks, so an alias into the palace is
+  not written after the palace was replaced.
+- An MCP write request holding the old palace's lock no longer hands off the cached client
+  and opens a replacement directory; it refuses, and the next open outside a write request
+  does the handoff.
+
 ## 2026-10-13 — Count fact-checker edit distance instead of wall-clock time
 
 - Replace the 0.2-second bound on zero-mention entity confusion with a call count.
