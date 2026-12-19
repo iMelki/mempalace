@@ -10,7 +10,6 @@ import pytest
 
 from mempalace import dedup
 
-
 # ── get_source_groups ─────────────────────────────────────────────────
 
 

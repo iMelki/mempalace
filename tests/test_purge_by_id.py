@@ -7,21 +7,21 @@ validated snapshot in Python, and deletes only that id.
 """
 
 import copy
-import hashlib
 import json
 
 import pytest
 from test_write_receipts import (
     _begin_recovery_rewrite,
+    _long_source_text,
     _managed_write_scope,
     _MemoryCollection,
     _seed_receipted_recovery_source,
-    _long_source_text,
     _store_and_run,
 )
 
 import mempalace.miner as miner_module
 import mempalace.write_receipts as write_receipts_module
+from mempalace.ids import make_drawer_id_from_chunk
 from mempalace.miner import process_file
 from mempalace.write_receipts import (
     META_OUTPUT_CONTENT_HASH,
@@ -321,7 +321,7 @@ def test_source_with_a_held_legacy_row_still_writes_its_new_chunks(tmp_path):
 
     source.write_text(_long_source_text("second"), encoding="utf-8")
     second_run = store.create_run(caller="test-runner", mode="test", config={"pipeline": "same"})
-    drawers, _ = process_file(receipt_run=second_run, **kwargs)
+    drawers, _, _skip = process_file(receipt_run=second_run, **kwargs)
 
     assert drawers > 0
     assert "unstamped-legacy" in collection.rows  # held, not deleted
@@ -530,10 +530,8 @@ def _collision_setup(tmp_path, *, legacy_source=None):
     process_file(receipt_run=first_run, **kwargs)
     old_chunks = len(collection.rows)
     canonical = next(iter(collection.rows.values()))[1]["source_file"]
-    colliding = (
-        "drawer_project_general_"
-        + hashlib.sha256((canonical + str(old_chunks)).encode()).hexdigest()[:24]
-    )
+    # The next output id the re-mine will generate (upstream's delimited drawer-id scheme).
+    colliding = make_drawer_id_from_chunk("project", "general", canonical, old_chunks)
     legacy_row = (
         "legacy text",
         {"source_file": legacy_source or canonical, "wing": "project", "room": "general"},
@@ -548,7 +546,7 @@ def test_held_row_with_a_generated_output_id_is_replaced_by_that_output(tmp_path
     """The normal re-mine of legacy drawers: the same source's row at an output id is replaced."""
     store, collection, kwargs, second_run, colliding, legacy_row = _collision_setup(tmp_path)
 
-    drawers, _ = process_file(receipt_run=second_run, **kwargs)
+    drawers, _, _skip = process_file(receipt_run=second_run, **kwargs)
 
     assert drawers > 0
     document, metadata = collection.rows[colliding]

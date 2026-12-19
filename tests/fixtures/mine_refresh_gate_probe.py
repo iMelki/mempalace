@@ -9,13 +9,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from mempalace.write_receipts import ReceiptStore, sha256_bytes  # noqa: E402
-from mempalace.mine_progress import (  # noqa: E402
+from mempalace.mine_progress import (
     MineProgressJournal,
     _digest,
     build_source_manifest,
 )
-from mempalace.mine_refresh import PrefixRefreshJournal  # noqa: E402
+from mempalace.mine_refresh import PrefixRefreshJournal
+from mempalace.write_receipts import ReceiptStore, sha256_bytes
 
 
 def refresh_probe(root, broken):

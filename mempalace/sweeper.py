@@ -34,13 +34,16 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Optional
 
+from .fsio import decode_source
 from .palace import get_collection, mine_lock, mine_palace_lock
 from .provenance import managed_adapter_ingest
+from .source_identity import source_directory_identity
 from .sources.base import AdapterSchema, BaseSourceAdapter, SourceItemMetadata, SourceRef
 from .sources.context import PalaceContext
 from .write_receipts import (
@@ -63,6 +66,9 @@ _SWEEPER_VOLATILE_METADATA = frozenset(
     {
         "source_file",
         "filed_at",
+        # Backends stamp ``last_modified`` from ``filed_at`` on add/upsert (upstream);
+        # it is as volatile as the ``filed_at`` it is derived from.
+        "last_modified",
         _SWEEPER_SEMANTIC_METADATA_HASH,
     }
 )
@@ -114,15 +120,26 @@ def parse_claude_jsonl(path: str) -> Iterator[dict]:
           "timestamp":  str,   # ISO 8601
           "role":       "user" | "assistant",
           "content":    str,   # flattened text
+          "encoding":   str,   # codec the line decoded with
         }
 
     Non-message records (progress, file-history-snapshot, system,
     queue-operation, last-prompt) are filtered out. Malformed lines are
     skipped silently — data quality is the transcript writer's problem,
     not ours.
+
+    Raises ``OSError`` when ``path`` is not a regular file. ``rglob`` in
+    ``sweep_directory`` lists a FIFO named ``session.jsonl`` like any
+    other match, and opening one for reading blocks in the kernel until a
+    writer appears — an unbounded hang for the whole sweep. ``stat`` never
+    blocks on one, and it raises for a missing path exactly as ``open``
+    did before, so callers see the same error for the same mistake.
     """
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
+    if not stat.S_ISREG(Path(path).stat().st_mode):
+        raise OSError(f"Refusing non-regular file: {path}")
+    with open(path, "rb") as f:
+        for raw_line in f:
+            line, encoding = decode_source(raw_line)
             line = line.strip()
             if not line:
                 continue
@@ -157,6 +174,7 @@ def parse_claude_jsonl(path: str) -> Iterator[dict]:
                 "timestamp": timestamp,
                 "role": role,
                 "content": content,
+                "encoding": encoding,
             }
 
 
@@ -505,6 +523,12 @@ class _SweeperJsonlAdapter(BaseSourceAdapter):
             metadata["filed_at"] = filed_at
         if self.source_label:
             metadata["source_label"] = self.source_label
+        # Which directory this source names, so sync can decide a
+        # swept drawer the way it decides a mined one. Follows source_label when
+        # given; a directory that answers nothing leaves the key out.
+        source_dir_ino = source_directory_identity(self.source_label or str(self.input_path))
+        if source_dir_ino:
+            metadata["source_dir_ino"] = source_dir_ino
         return metadata
 
     def _scan_source(self) -> tuple[dict[str, str], set[str], set[str]]:
@@ -922,6 +946,27 @@ def sweep_directory(
 
     failures: list[dict] = []
     for f in files:
+        # A non-regular match is not a sweep failure, it is nothing to sweep.
+        # ``rglob`` lists a FIFO or a symlink to /dev/null like any other
+        # ``*.jsonl``; report it the way ``miner.scan_project`` reports one
+        # and leave ``failures`` (and the exit status) for real errors.
+        # ``parse_claude_jsonl`` still refuses one, for callers arriving by
+        # another route.
+        try:
+            regular = stat.S_ISREG(f.stat().st_mode)
+        except OSError as exc:
+            # A stat that FAILS is a real error, not a benign type. A dangling
+            # symlink, a symlink loop and a file unlinked between rglob and
+            # here all land here, and every one of them used to reach ``open``
+            # and be booked below. Keep booking them, or ``sweep`` reports
+            # success on a transcript it could not read.
+            logger.error("sweeper: stat failed on %s: %s", f, exc)
+            print(f"  WARNING: stat failed on {f}: {exc}", file=sys.stderr)
+            failures.append({"file": str(f), "error": str(exc)})
+            continue
+        if not regular:
+            print(f"  SKIP: {f.name} (not a regular file)", file=sys.stderr)
+            continue
         try:
             result = sweep(
                 str(f),

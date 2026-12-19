@@ -1,36 +1,137 @@
 name: Sync from Upstream
 
+# Weekly merge of MemPalace/mempalace main into a review branch off dev.
+# Never pushes to main or dev: a clean merge becomes a PR into dev; a
+# conflicting merge opens (or updates) an issue listing the conflicted files.
+#
+# Note: pull requests created with GITHUB_TOKEN do not trigger other
+# workflows, so CI does not start on the sync PR by itself. Push a commit to
+# the branch, or close and reopen the PR, to run CI before merging.
+
 on:
   schedule:
     # Every Monday at 04:00 UTC
     - cron: '0 4 * * 1'
   workflow_dispatch:
 
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/MemPalace/mempalace.git
+  UPSTREAM_BRANCH: main
+  BASE_BRANCH: dev
+  ISSUE_TITLE: Upstream sync needs manual merge
+
 jobs:
   sync:
-    name: Sync fork main with MemPalace/mempalace
+    name: Merge upstream main into a sync branch off dev
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
     steps:
-      - name: Merge upstream into fork main
-        uses: actions/github-script@v7
+      - name: Check out dev
+        uses: actions/checkout@v4
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            try {
-              await github.rest.repos.mergeUpstream({
-                owner: context.repo.owner,
-                repo:  context.repo.repo,
-                branch: 'main',
-              });
-              core.info('Upstream sync complete — fork main is up to date.');
-            } catch (err) {
-              if (err.status === 409) {
-                core.warning('Merge conflict detected. Manual reconciliation required.');
-                core.setFailed('Upstream sync skipped due to conflict — reconcile manually.');
-              } else {
-                throw err;
-              }
-            }
+          ref: ${{ env.BASE_BRANCH }}
+          fetch-depth: 0
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          echo "UPSTREAM_SHA=$(git rev-parse "upstream/$UPSTREAM_BRANCH")" >> "$GITHUB_ENV"
+
+      - name: Check whether dev already contains upstream
+        id: check
+        run: |
+          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
+            echo "up_to_date=true" >> "$GITHUB_OUTPUT"
+            echo "dev already contains upstream $UPSTREAM_SHA; nothing to do."
+          else
+            echo "up_to_date=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Skip when a sync PR is already open
+        id: open_pr
+        if: steps.check.outputs.up_to_date == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          count=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE_BRANCH&per_page=100" \
+            --jq '[.[] | select(.head.ref | startswith("sync/upstream-"))] | length')
+          if [ "$count" -gt 0 ]; then
+            echo "An upstream sync PR is already open; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream into a sync branch
+        id: merge
+        if: steps.check.outputs.up_to_date == 'false' && steps.open_pr.outputs.skip == 'false'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          branch="sync/upstream-$(date -u +%Y-%m-%d)"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          git checkout -b "$branch"
+          if git merge --no-edit "upstream/$UPSTREAM_BRANCH" \
+              -m "Merge upstream MemPalace/mempalace $UPSTREAM_BRANCH (${UPSTREAM_SHA:0:12}) into $BASE_BRANCH"; then
+            echo "clean=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+            git merge --abort
+          fi
+
+      - name: Push the sync branch and open a PR into dev
+        if: steps.merge.outputs.clean == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.merge.outputs.branch }}
+        run: |
+          git push origin "HEAD:refs/heads/$BRANCH"
+          body="Automated weekly merge of \`MemPalace/mempalace\` \`$UPSTREAM_BRANCH\` (\`$UPSTREAM_SHA\`) into \`$BASE_BRANCH\`.
+
+          The merge applied without conflicts. Review the upstream changes before merging.
+
+          **CI has not run on this PR.** Pull requests created with \`GITHUB_TOKEN\` do not trigger other workflows. Push a commit to \`$BRANCH\`, or close and reopen this PR, to start CI."
+          gh api "repos/$GITHUB_REPOSITORY/pulls" \
+            -f head="$BRANCH" \
+            -f base="$BASE_BRANCH" \
+            -f title="Sync with upstream MemPalace $UPSTREAM_BRANCH ($(date -u +%Y-%m-%d))" \
+            -f body="$body"
+
+      - name: Open or update the conflict issue
+        if: steps.merge.outputs.clean == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          files=$(sed 's/^/- `/; s/$/`/' "$RUNNER_TEMP/conflicts.txt")
+          body="The weekly merge of \`MemPalace/mempalace\` \`$UPSTREAM_BRANCH\` (\`$UPSTREAM_SHA\`) into \`$BASE_BRANCH\` stopped on conflicts in these files:
+
+          $files
+
+          Merge it by hand on a \`sync/upstream-<date>\` branch off \`$BASE_BRANCH\` and open a PR into \`$BASE_BRANCH\`.
+
+          Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          number=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            --jq "[.[] | select(.pull_request == null and .title == \"$ISSUE_TITLE\")][0].number // empty")
+          if [ -n "$number" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -f body="$body" > /dev/null
+            echo "Updated issue #$number"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$ISSUE_TITLE" -f body="$body" > /dev/null
+            echo "Opened a new issue"
+          fi
+
+      - name: Fail on conflicts
+        if: steps.merge.outputs.clean == 'false'
+        run: |
+          echo "::error::Upstream merge has conflicts; see the '$ISSUE_TITLE' issue."
+          exit 1

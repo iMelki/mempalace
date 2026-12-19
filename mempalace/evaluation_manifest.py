@@ -31,7 +31,6 @@ from .evaluation_identity import (
 from .repair import COLLECTION_NAME
 from .write_receipts import _package_source_digest
 
-
 INVENTORY_SCHEMA = "mempalace-evaluation-logical-inventory/v1"
 ATTESTATION_SCHEMA = "mempalace-evaluation-corpus-attestation/v1"
 SNAPSHOT_METHOD = "sqlite-online-backup/v1"

@@ -8,7 +8,6 @@ from typing import Any, Optional
 
 from .palace import mine_lock, mine_palace_lock
 from .receipt_verifier import ReceiptVerificationError
-from .sources.base import BaseSourceAdapter, DrawerRecord, SourceItemMetadata, SourceRef
 from .sources._context_capabilities import (
     _complete_reused_context_receipt,
     _discard_rewrite_recovery,
@@ -20,6 +19,7 @@ from .sources._context_capabilities import (
     _snapshot_managed_source,
     _verify_context_receipt,
 )
+from .sources.base import BaseSourceAdapter, DrawerRecord, SourceItemMetadata, SourceRef
 from .sources.context import PalaceContext
 from .write_receipts import (
     ManagedRunIdentity,

@@ -16,6 +16,7 @@ import time
 from collections import defaultdict
 from typing import Any, DefaultDict
 
+from . import paths
 
 COLLECTION_NAME = "mempalace_drawers"
 
@@ -70,7 +71,7 @@ def _default_palace_path() -> str:
 
         return DEFAULT_PALACE_PATH
     except Exception:
-        return os.path.join(os.path.expanduser("~"), ".mempalace", "palace")
+        return str(paths.state_path("palace"))
 
 
 # ---------------------------------------------------------------------------

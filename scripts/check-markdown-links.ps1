@@ -37,6 +37,10 @@ function Resolve-MarkdownTarget {
 
     if ([string]::IsNullOrWhiteSpace($cleanTarget)) { return $null }
     if ($cleanTarget -match '^(https?|mailto|tel|mdc|file):') { return $null }
+    # Any other URI scheme (sidecar://, ...) is not a repo-local file.
+    if ($cleanTarget -match '^[A-Za-z][A-Za-z0-9+.-]*://') { return @() }
+    # Template placeholders ({baseDir}/...) are filled in by the consumer.
+    if ($cleanTarget -match '\{[A-Za-z_][A-Za-z0-9_]*\}') { return @() }
     if ($cleanTarget.StartsWith('#')) { return $null }
     if ($cleanTarget.StartsWith('data:')) { return $null }
 

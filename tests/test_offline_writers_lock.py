@@ -12,13 +12,12 @@ import pytest
 
 from mempalace import cli, dedup, repair
 from mempalace.miner import add_drawer
-from mempalace.palace_identity import PalaceIdentityError, capture_palace_identity
 from mempalace.palace import (
-    MineAlreadyRunning,
     PalaceWriteLocked,
     exit_75_when_write_locked,
     mine_palace_lock,
 )
+from mempalace.palace_identity import PalaceIdentityError, capture_palace_identity
 
 
 @pytest.fixture
@@ -41,12 +40,26 @@ def free_palace(tmp_path):
 
 
 def _lock_is_held_by_someone(palace):
-    """True when another writer (here: this probe) cannot take the palace write lock."""
-    try:
-        with mine_palace_lock(str(palace)):
-            return False
-    except MineAlreadyRunning:
-        return True
+    """True when another writer (here: a probe process) cannot take the palace write lock.
+
+    Adapted for the upstream merge: ``mine_palace_lock`` is re-entrant within one process,
+    so the probe runs in a child process, the way a competing writer would.
+    """
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys\n"
+        "from mempalace.palace import MineAlreadyRunning, mine_palace_lock\n"
+        "try:\n"
+        "    with mine_palace_lock(sys.argv[1]):\n"
+        "        pass\n"
+        "except MineAlreadyRunning:\n"
+        "    sys.exit(3)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", probe, str(palace)], check=False)
+    assert result.returncode in (0, 3), result
+    return result.returncode == 3
 
 
 def _mock_backend(backend_cls, collection):
@@ -145,10 +158,23 @@ def test_dedup_dry_run_does_not_need_the_lock(backend_cls, held_palace):
     backend_cls.assert_called()  # it got past the lock check and opened the palace
 
 
+@pytest.fixture
+def _no_sqlite_preflight(monkeypatch):
+    """The fake ``chroma.sqlite3`` is not a database; upstream's repair preflight
+    (quick_check + poisoned max_seq_id scan) would stop the rebuild before the lock
+    contract under test is reached."""
+    monkeypatch.setattr("mempalace.repair.sqlite_integrity_errors", lambda *a, **k: [])
+    monkeypatch.setattr("mempalace.repair.resolve_repair_preflight_errors", lambda *a, **k: [])
+    monkeypatch.setattr(
+        "mempalace.repair.maybe_repair_poisoned_max_seq_id_before_rebuild",
+        lambda *a, **k: None,
+    )
+
+
 @patch("mempalace.migrate.confirm_destructive_action", return_value=True)
 @patch("mempalace.backends.chroma.ChromaBackend")
 def test_cli_repair_rebuild_refuses_before_extracting_or_deleting(
-    backend_cls, _confirm, held_palace
+    backend_cls, _confirm, held_palace, _no_sqlite_preflight
 ):
     collection = MagicMock()
     collection.count.return_value = 2
@@ -186,7 +212,7 @@ class _PagedDrawers:
 @patch("mempalace.migrate.confirm_destructive_action", return_value=True)
 @patch("mempalace.backends.chroma.ChromaBackend")
 def test_cli_repair_rebuilds_from_the_count_read_after_taking_the_lock(
-    backend_cls, _confirm, _safety, free_palace
+    backend_cls, _confirm, _safety, free_palace, _no_sqlite_preflight
 ):
     """A writer adds a drawer just before the lock is granted: the count read before the lock is 2.
 
@@ -196,10 +222,26 @@ def test_cli_repair_rebuilds_from_the_count_read_after_taking_the_lock(
     import mempalace.palace as palace_module
 
     drawers = _PagedDrawers(["d1", "d2"])
-    rebuilt = MagicMock()
+    created = {}
+
+    def _create_recording_collection(_palace_path, name, *_a, **_kw):
+        # The rebuild stages into a temp collection and then re-files the live one;
+        # each must report the rows it actually received so the count checks pass.
+        col = MagicMock()
+        col.filed_ids = []
+
+        def _record(**kwargs):
+            col.filed_ids.extend(kwargs["ids"])
+
+        col.add.side_effect = _record
+        col.upsert.side_effect = _record
+        col.count.side_effect = lambda: len(col.filed_ids)
+        created[name] = col
+        return col
+
     backend = _mock_backend(backend_cls, MagicMock())
     backend.get_collection.return_value = drawers
-    backend.create_collection.return_value = rebuilt
+    backend.create_collection.side_effect = _create_recording_collection
     real_writer = palace_module.exclusive_palace_writer
 
     @contextlib.contextmanager
@@ -212,8 +254,9 @@ def test_cli_repair_rebuilds_from_the_count_read_after_taking_the_lock(
     with patch.object(palace_module, "exclusive_palace_writer", writer_lands_before_the_lock):
         cli.cmd_repair(args)
 
-    filed = [i for call in rebuilt.add.call_args_list for i in call.kwargs["ids"]]
-    assert filed == ["d1", "d2", "d3"]
+    live = [col for name, col in created.items() if not name.endswith("__repair_tmp")]
+    assert len(live) == 1
+    assert live[0].filed_ids == ["d1", "d2", "d3"]
 
 
 @patch("mempalace.repair.ChromaBackend")

@@ -19,6 +19,7 @@ from .write_receipts import (
     RECEIPT_STATES,
     ReceiptIdentityError,
     ReceiptStore,
+    document_bytes,
     manifest_digest,
     receipt_event_id,
     sha256_bytes,
@@ -422,7 +423,7 @@ def _rows_by_id(result: Any) -> dict[str, tuple[str, dict]]:
 
 
 def _row_conflicts(item: dict, document: str, metadata: dict, source: dict) -> bool:
-    if sha256_bytes(document.encode("utf-8")) != item["content_hash"]:
+    if sha256_bytes(document_bytes(document)) != item["content_hash"]:
         return True
     required = {
         META_RECEIPT_ID: item["producer_receipt_id"],

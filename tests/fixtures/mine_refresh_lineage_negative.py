@@ -6,9 +6,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import pytest  # noqa: E402
+import pytest
 
-from mempalace import mine_refresh_recovery  # noqa: E402
+from mempalace import mine_refresh_recovery
 
 
 def accept_unrelated_head(current, _state, verification_args):

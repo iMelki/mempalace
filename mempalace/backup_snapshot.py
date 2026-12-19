@@ -52,9 +52,9 @@ import argparse
 import hashlib
 import json
 import os
-import stat
 import shutil
 import sqlite3
+import stat
 import sys
 import time
 import uuid
@@ -66,10 +66,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-from .palace import MineAlreadyRunning, mine_palace_lock
-from .snapshot_errors import PalaceSnapshotError
+from . import paths
 from .maintenance_identity import maintenance_owner_identity
+from .palace import MineAlreadyRunning, mine_palace_lock
+from .palace_identity import capture_palace_identity, lock_digest
+from .snapshot_errors import PalaceSnapshotError
 from .snapshot_lease_release import rename_owned_marker
+
+
+def _palace_lock_held_by_this_process(palace_path) -> bool:
+    from . import palace as _palace
+
+    try:
+        identity = capture_palace_identity(str(palace_path))
+    except OSError:
+        return False
+    return _palace._held_by_this_process(lock_digest(identity.key))
+
 
 SNAPSHOT_RECEIPT_SCHEMA = "mempalace-backup-snapshot-receipt/v1"
 SNAPSHOT_RECEIPT_FILENAME = "backup-snapshot-receipt.json"
@@ -330,6 +343,10 @@ def clean_client_lease(
                 raise PalaceSnapshotError(
                     "clean-client lease unavailable: maintenance marker cannot be raised"
                 ) from exc
+        # Upstream's mine_palace_lock is re-entrant per process; the lease must stay
+        # exclusive, so a writer already holding it in this process refuses it too.
+        if _palace_lock_held_by_this_process(resolved):
+            raise MineAlreadyRunning(f"this process already holds the palace lock for {resolved}")
         with mine_palace_lock(str(resolved)):
             yield {
                 "kind": LEASE_KIND,
@@ -768,7 +785,7 @@ def stage_palace_snapshot(
                         )
                     )
 
-            metadata_root = palace_root / ".mempalace"
+            metadata_root = palace_root / paths.DIRNAME
             if metadata_root.is_dir() and not _is_link_or_reparse(metadata_root):
                 unclassified = [
                     child.name
@@ -780,7 +797,7 @@ def stage_palace_snapshot(
                         "unclassified .mempalace metadata entries: "
                         + ",".join(sorted(unclassified))
                     )
-                staged_metadata = staged_root / ".mempalace"
+                staged_metadata = staged_root / paths.DIRNAME
                 staged_metadata.mkdir(parents=True, exist_ok=False)
                 for child in sorted(metadata_root.iterdir(), key=lambda p: p.name.lower()):
                     if child.is_dir():
@@ -790,7 +807,7 @@ def stage_palace_snapshot(
                     planned.append(
                         (
                             {
-                                "relativePath": f".mempalace/{child.name}",
+                                "relativePath": f"{paths.DIRNAME}/{child.name}",
                                 "kind": "palace-metadata",
                                 "bytes": 0,
                                 "fileCount": 0,
@@ -1297,7 +1314,7 @@ def _cli_failure(args, exc):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mempalace backup-snapshot")
-    parser.add_argument("--palace-path", default=str(Path.home() / ".mempalace" / "palace"))
+    parser.add_argument("--palace-path", default=str(paths.state_path("palace")))
     parser.add_argument("--staging-dir", default="")
     parser.add_argument(
         "--weekly-verify-root", default="", help="Full check of latest complete COPY"

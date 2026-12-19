@@ -2,7 +2,6 @@ import json
 from collections import Counter
 from pathlib import Path
 
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = REPO_ROOT / "docs" / "research" / "managed-write-boundary-dispositions-2026-07-14.json"
 EXPECTED_IDS = {

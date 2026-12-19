@@ -6,8 +6,7 @@ from contextlib import closing
 
 import pytest
 
-from mempalace import backup_snapshot
-from mempalace import snapshot_verification
+from mempalace import backup_snapshot, snapshot_verification
 from mempalace.snapshot_verification import sqlite_check
 
 

@@ -1,7 +1,7 @@
 """Process/boot identity and complete snapshot-lease publication contract."""
 
-import os
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path

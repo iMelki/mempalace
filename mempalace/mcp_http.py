@@ -35,13 +35,13 @@ except ModuleNotFoundError as exc:  # pragma: no cover - exercised without the o
         "Native HTTP MCP support requires Python 3.10+ and `pip install 'mempalace[mcp-http]'`."
     ) from exc
 
-from .mcp_backend_calls import BackendCallGate, UnobservedBackendCalls
-from .mcp_dispatch import ToolDispatchError, list_tool_specs
 from .evaluation_identity import (
     EvaluationCorpusManifestError,
     load_evaluation_corpus_manifest,
     validate_evaluation_corpus_manifest,
 )
+from .mcp_backend_calls import BackendCallGate, UnobservedBackendCalls
+from .mcp_dispatch import ToolDispatchError, list_tool_specs
 from .version import __version__
 from .write_receipts import _package_source_digest
 
