@@ -1,7 +1,7 @@
 """Deliberately retain snapshot readers and prove native-view recovery fails."""
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import pytest
 

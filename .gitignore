@@ -2,6 +2,7 @@
 dist/
 build/
 __pycache__/
+.hypothesis/
 *.pyc
 .pytest_cache/
 mempal.yaml
@@ -48,3 +49,13 @@ venv/
 # directory is excluded.
 /.local-logs/
 /.tmp/
+.envrc
+.review-logs
+
+# Rust & Native build artifacts
+target/
+*.pyd
+*.so
+*.dylib
+*.exe
+

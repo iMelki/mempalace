@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from mempalace.evaluation_identity import EvaluationCorpusManifestError
+from mempalace.evaluation_identity import EvaluationCorpusManifestError, sha256_identity
 from mempalace.evaluation_manifest import (
     ATTESTATION_SCHEMA,
     SNAPSHOT_METHOD,
@@ -14,8 +14,6 @@ from mempalace.evaluation_manifest import (
     prepare_evaluation_snapshot,
     scan_evaluation_snapshot,
 )
-from mempalace.evaluation_identity import sha256_identity
-
 
 DATA_PLANE_ID = "sha256:" + "d" * 64
 

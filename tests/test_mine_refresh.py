@@ -5,8 +5,8 @@ import ntpath
 import os
 import subprocess
 import sys
-from pathlib import Path
 from contextlib import nullcontext
+from pathlib import Path
 
 import pytest
 
@@ -199,9 +199,10 @@ def test_pending_refresh_rejects_verified_lineage_with_missing_head_outputs(tmp_
     pending = _hard_crash_refresh(fixture)
     mine(str(project), str(palace))
     head = ReceiptStore(palace).find_current_read_only(pending["source"]["identity"])
+    from types import SimpleNamespace
+
     from mempalace.mine_refresh_recovery import recover_pending_head
     from mempalace.receipt_verifier import verify_receipt
-    from types import SimpleNamespace
 
     journal = PrefixRefreshJournal(
         MineProgressJournal(progress, manifest=load_source_manifest(fixture[2]))

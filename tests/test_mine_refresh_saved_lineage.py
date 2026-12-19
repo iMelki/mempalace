@@ -3,12 +3,12 @@
 from pathlib import Path
 
 import pytest
+from test_mine_refresh import _interrupted, _resume
 
 from mempalace.mine_progress import MineProgressError, MineProgressJournal, load_source_manifest
 from mempalace.mine_refresh import PrefixRefreshJournal, _snapshot_item
 from mempalace.miner import mine
 from mempalace.write_receipts import ReceiptStore
-from test_mine_refresh import _interrupted, _resume
 
 
 @pytest.mark.parametrize("unrelated", ["other-bytes", "other-config"])

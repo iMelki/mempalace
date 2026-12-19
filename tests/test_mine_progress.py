@@ -13,8 +13,8 @@ import pytest
 from mempalace.cli import cmd_mine
 from mempalace.mine_progress import (
     MineManifestDrift,
-    MinePlanJournal,
     MinePlanError,
+    MinePlanJournal,
     MineProgressError,
     MineProgressJournal,
     build_source_manifest,

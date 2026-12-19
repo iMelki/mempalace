@@ -13,7 +13,6 @@ from mempalace.conversation_chunking import (
     split_text_bounded,
 )
 
-
 SOURCE_HASH = privacy_safe_identity("conversation-source", "synthetic/source.json")
 
 

@@ -17,10 +17,10 @@ import chromadb
 import pytest
 from chromadb.api.shared_system_client import SharedSystemClient
 
+import mempalace.palace as palace_module
 from mempalace import write_receipts as _wr
 from mempalace.backends import chroma as chroma_module
 from mempalace.backends.chroma import ChromaBackend
-import mempalace.palace as palace_module
 from mempalace.palace import exclusive_palace_writer, mine_palace_lock
 from mempalace.palace_identity import PalaceIdentity, PalaceIdentityError, capture_palace_identity
 
@@ -388,6 +388,19 @@ def test_a_directory_replaced_between_the_writer_lock_and_the_open_is_refused(tm
     assert not (palace / "chroma.sqlite3").exists()  # nothing was opened or repaired there
 
 
+def _write_real_sqlite(path):
+    """A real (empty) SQLite file: the repair preflight runs PRAGMA quick_check on it
+    before the write lock, so a placeholder byte string would abort repair early."""
+    import sqlite3
+
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("CREATE TABLE placeholder (x)")
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _swapping_writer(palace, tmp_path, monkeypatch):
     """Make exclusive_palace_writer replace the palace directory right after the lock."""
     real = palace_module.exclusive_palace_writer
@@ -410,7 +423,7 @@ def test_compress_refuses_a_directory_replaced_after_the_lock(tmp_path, monkeypa
 
     palace = tmp_path / "palace"
     palace.mkdir()
-    (palace / "chroma.sqlite3").write_bytes(b"db")
+    _write_real_sqlite(palace / "chroma.sqlite3")
     _swapping_writer(palace, tmp_path, monkeypatch)
     args = argparse.Namespace(palace=str(palace), wing=None, dry_run=True, config=None)
 
@@ -425,7 +438,7 @@ def test_repair_refuses_a_directory_replaced_after_the_lock(tmp_path, monkeypatc
 
     palace = tmp_path / "palace"
     palace.mkdir()
-    (palace / "chroma.sqlite3").write_bytes(b"db")
+    _write_real_sqlite(palace / "chroma.sqlite3")
     _swapping_writer(palace, tmp_path, monkeypatch)
     args = argparse.Namespace(palace=str(palace), yes=True)
 
@@ -657,6 +670,8 @@ def test_compress_refuses_to_write_closets_when_the_directory_is_replaced_after_
 
     palace = tmp_path / "palace"
     palace.mkdir()
+    # Upstream's compress open checks for a backend database before opening.
+    _write_real_sqlite(palace / "chroma.sqlite3")
     created, upserted = [], []
 
     class ClosetsCollection:
@@ -693,7 +708,9 @@ def test_compress_refuses_to_write_closets_when_the_directory_is_replaced_after_
 
     monkeypatch.setattr(chromadb, "PersistentClient", lambda **_kw: FakeClient())
     monkeypatch.setattr(ChromaBackend, "_prepare_palace_for_open", staticmethod(lambda _p: None))
-    monkeypatch.setattr(ChromaBackend, "_resolve_embedding_function", staticmethod(lambda: None))
+    monkeypatch.setattr(
+        ChromaBackend, "_resolve_embedding_function", staticmethod(lambda **_: None)
+    )
     monkeypatch.setattr(chroma_module, "_pin_hnsw_threads", lambda _collection: None)
     args = argparse.Namespace(palace=str(palace), wing=None, dry_run=False, config=None)
 

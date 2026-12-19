@@ -129,7 +129,7 @@
       "managedRepresentation": "Emit derived-output receipts that bind source manifests, model identity, configuration digest, and exact generated closets.",
       "reason": "Generated summaries are derived memory outputs whose reproducibility depends on both source state and model/configuration.",
       "evidence": [
-        {"path": "mempalace/cli.py", "line": 886},
+        {"path": "mempalace/cli/cmd_serve.py", "line": 195},
         {"path": "tests/test_cli.py", "line": 945}
       ],
       "requiredAcceptance": ["source lineage", "model/config digest", "replacement rollback test"]
@@ -197,8 +197,8 @@
       "acceptanceStatus": "met-on-dev",
       "evidence": [
         {"path": "mempalace/mcp_managed_writes.py", "line": 1},
-        {"path": "mempalace/mcp_server.py", "line": 1057},
-        {"path": "tests/test_mcp_server.py", "line": 694},
+        {"path": "mempalace/mcp_server/tools_managed.py", "line": 305},
+        {"path": "tests/test_mcp_fork.py", "line": 1},
         {"path": "docs/research/mcp-managed-write-contract-2026-07-15.md", "line": 1}
       ],
       "requiredAcceptance": ["logical source contract", "delete invalidation", "transport-neutral exact readback"]
@@ -213,8 +213,8 @@
       "acceptanceStatus": "met-on-dev",
       "evidence": [
         {"path": "mempalace/mcp_managed_writes.py", "line": 1},
-        {"path": "mempalace/mcp_server.py", "line": 1493},
-        {"path": "tests/test_mcp_server.py", "line": 1200},
+        {"path": "mempalace/mcp_server/tools_managed.py", "line": 339},
+        {"path": "tests/test_mcp_fork.py", "line": 1},
         {"path": "docs/research/mcp-managed-write-contract-2026-07-15.md", "line": 1}
       ],
       "requiredAcceptance": ["common lock", "managed diary receipt", "MCP integration recovery test"]
@@ -253,7 +253,7 @@
       "retirementTarget": "Keep raw mutation primitives private to receipt-aware core code and expose read-only public collection views.",
       "reason": "Any public raw handle can bypass source identity, recovery snapshots, and receipt publication by construction.",
       "evidence": [
-        {"path": "mempalace/palace.py", "line": 53},
+        {"path": "mempalace/palace/collection.py", "line": 290},
         {"path": "mempalace/backends/chroma.py", "line": 724}
       ],
       "requiredAcceptance": ["read-only public facade", "private write authority", "compatibility deprecation tests"]
@@ -297,7 +297,7 @@
       "retirementTarget": "Route the CLI to one receipt-aware repair service and remove the duplicate direct implementation.",
       "reason": "Two repair implementations can drift on locking, backup, receipt, and verification behavior.",
       "evidence": [
-        {"path": "mempalace/cli.py", "line": 748},
+        {"path": "mempalace/cli/cmd_repair.py", "line": 257},
         {"path": "mempalace/repair.py", "line": 998}
       ],
       "requiredAcceptance": ["single repair service", "CLI output compatibility", "receipt-aware integration test"]
@@ -311,8 +311,8 @@
       "reason": "Transport caching should not own database creation or expose a second write path around the canonical backend boundary.",
       "acceptanceStatus": "partial-no-create-on-read-proven-read-facade-open",
       "evidence": [
-        {"path": "mempalace/mcp_server.py", "line": 477},
-        {"path": "tests/test_mcp_server.py", "line": 694}
+        {"path": "mempalace/mcp_server/_session.py", "line": 200},
+        {"path": "tests/test_mcp_fork.py", "line": 1}
       ],
       "requiredAcceptance": ["read facade", "no create-on-read", "transport mutation delegation tests"]
     },
@@ -324,7 +324,7 @@
       "boundaryContract": "mempalace-operational-artifact-ownership/v1",
       "reason": "These files are inputs, exports, or operational evidence rather than current palace representations and must not inflate drawer completeness denominators.",
       "evidence": [
-        {"path": "mempalace/cli.py", "line": 176},
+        {"path": "mempalace/cli/cmd_query.py", "line": 57},
         {"path": "mempalace/hooks_cli.py", "line": 309}
       ],
       "requiredAcceptance": ["artifact inventory", "atomicity and privacy policy", "explicit completeness exclusion"]

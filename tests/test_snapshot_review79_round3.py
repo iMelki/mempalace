@@ -9,11 +9,10 @@ import sys
 from pathlib import Path
 
 import pytest
-
-from mempalace import backup_snapshot as backup
-from mempalace import snapshot_verification as verification
 from test_backup_snapshot import _build_palace
 from test_snapshot_quick_weekly import stage
+
+from mempalace import backup_snapshot as backup, snapshot_verification as verification
 
 
 def segment(receipt):

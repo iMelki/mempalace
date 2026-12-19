@@ -6,10 +6,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-import pytest  # noqa: E402
+import pytest
 
-from mempalace.mine_refresh import PrefixRefreshJournal  # noqa: E402
-
+from mempalace.mine_refresh import PrefixRefreshJournal
 
 if __name__ == "__main__":
     tests = [

@@ -6,9 +6,9 @@ import sqlite3
 from contextlib import closing
 
 import pytest
+from test_backup_snapshot import _build_palace
 
 from mempalace import backup_snapshot as backup
-from test_backup_snapshot import _build_palace
 
 
 def damaged_page(database, target):
@@ -243,6 +243,7 @@ def test_structure_mismatch_fails_snapshot_closed(tmp_path, monkeypatch):
 
 def test_weekly_sqlite_vm_deadline_is_attributed_as_budget_failure(tmp_path):
     import time
+
     from mempalace.snapshot_verification import sqlite_check
 
     database = tmp_path / "large.sqlite3"
@@ -354,6 +355,7 @@ def test_real_module_cli_returns_structured_weekly_success_and_refusal(tmp_path)
     import subprocess
     import sys
     from pathlib import Path
+
     from mempalace.snapshot_verification import WEEKLY_SCHEMA
 
     live, staging, _ = stage(tmp_path)

@@ -5,12 +5,11 @@ file, or call an embedding model.  Normalizers provide :class:`ConversationUnit`
 records and the miner persists the returned scalar metadata.
 """
 
-from dataclasses import dataclass
 import hashlib
 import re
 import unicodedata
+from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple, Union
-
 
 # v2 (2026-08): two changes to what a stored drawer contains, so drawers built
 #               under v1 must be rebuilt to benefit.

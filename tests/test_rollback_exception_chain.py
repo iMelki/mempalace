@@ -10,7 +10,6 @@ import sys
 import traceback
 
 import pytest
-
 from test_write_receipts import (
     _long_source_text,
     _MemoryCollection,
@@ -183,6 +182,6 @@ def test_the_fail_record_carries_no_digest_of_the_rollback_message(tmp_path, mon
     assert records[0]["message_digest"] == records[1]["message_digest"]
     assert records[0]["message_digest"] == sha256_text(ROLLBACK_FAILED_DIAGNOSTIC_ID)
     assert records[0]["cause_types"] == records[1]["cause_types"]
-    for (store, error, rollback), record in zip((first, second), records):
+    for (_store, error, rollback), record in zip((first, second), records):
         assert sha256_text(str(error)) != record["message_digest"]
         assert sha256_text(str(rollback)) != record["message_digest"]

@@ -1,7 +1,7 @@
 """Disposable lease lifecycle tests; no production snapshot or process kill."""
 
-import os
 import json
+import os
 import subprocess
 import sys
 from contextlib import contextmanager

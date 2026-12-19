@@ -165,7 +165,7 @@ def mine_once(project_dir: str, palace_path: str, batched: bool) -> tuple[int, f
     t0 = time.perf_counter()
     for filepath in files:
         if batched:
-            drawers, _ = miner.process_file(
+            drawers, _, _ = miner.process_file(
                 filepath=filepath,
                 project_path=project_path,
                 collection=collection,

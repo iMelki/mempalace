@@ -13,15 +13,15 @@ import time
 from pathlib import Path
 
 import pytest
-
-import mempalace.write_receipts as write_receipts_module
-from mempalace.miner import legacy_unreadable_report_lines, process_file
-from mempalace.write_receipts import ReceiptStore, sha256_bytes
 from test_write_receipts import (
     _begin_recovery_rewrite,
     _managed_write_scope,
     _seed_receipted_recovery_source,
 )
+
+import mempalace.write_receipts as write_receipts_module
+from mempalace.miner import legacy_unreadable_report_lines, process_file
+from mempalace.write_receipts import ReceiptStore, sha256_bytes
 
 _BOUNDED_SECONDS = 5.0
 _TEST_TIMEOUT = 0.2
@@ -333,7 +333,7 @@ def test_remining_a_not_complete_source_is_a_safe_managed_rewrite(tmp_path):
     assert store.find_current(identity) is None
 
     second_run = store.create_run(caller="test-runner", mode="test", config={"fixture": 1})
-    drawers, _ = process_file(filepath=source, receipt_run=second_run, **kwargs)
+    drawers, _, _skip = process_file(filepath=source, receipt_run=second_run, **kwargs)
 
     ids_after = {
         name: sorted(collection.get(where={"source_file": str(path)})["ids"])

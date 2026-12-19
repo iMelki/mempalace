@@ -16,19 +16,19 @@ import pytest
 
 pytest.importorskip("mcp")
 
-import anyio  # noqa: E402
-import httpx  # noqa: E402
-import uvicorn  # noqa: E402
-from mcp import ClientSession  # noqa: E402
-from mcp.client.streamable_http import streamable_http_client  # noqa: E402
-from starlette.testclient import TestClient  # noqa: E402
+import anyio
+import httpx
+import uvicorn
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from starlette.testclient import TestClient
 
-import mempalace.mcp_http as mcp_http_module  # noqa: E402
-from mempalace.evaluation_identity import (  # noqa: E402
+import mempalace.mcp_http as mcp_http_module
+from mempalace.evaluation_identity import (
     EVALUATION_CORPUS_MANIFEST_SCHEMA,
     sha256_identity,
 )
-from mempalace.mcp_http import (  # noqa: E402
+from mempalace.mcp_http import (
     DEFAULT_HOST,
     DEFAULT_MAX_CONCURRENCY,
     DEFAULT_MAX_SESSIONS,
@@ -40,7 +40,6 @@ from mempalace.mcp_http import (  # noqa: E402
     create_http_app,
     resolve_auth_token,
 )
-
 
 AUTH_FIXTURE = "unit-test-loopback-token"
 PROTOCOL_VERSION = "2025-11-25"
@@ -705,7 +704,7 @@ def test_four_concurrent_http_status_calls_use_real_dispatch_and_single_probe(
     from mempalace import mcp_server
 
     monkeypatch.setattr(mcp_server, "_config", config)
-    monkeypatch.setattr(mcp_server, "_kg", kg)
+    monkeypatch.setattr(mcp_server, "_get_kg", lambda *a, **kw: kg)
     monkeypatch.setattr(mcp_server, "_vector_disabled", False)
     monkeypatch.setattr(mcp_server, "_vector_disabled_reason", "")
     monkeypatch.setattr(
@@ -721,7 +720,7 @@ def test_four_concurrent_http_status_calls_use_real_dispatch_and_single_probe(
         },
     )
     mcp_server._invalidate_hnsw_capacity_probe_cache()
-    disposable_collection = mcp_server._get_collection(create=True, with_embedding=False)
+    disposable_collection = mcp_server._get_collection(create=True)
     assert disposable_collection is not None
     assert disposable_collection.count() == 0
 

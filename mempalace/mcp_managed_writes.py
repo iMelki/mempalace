@@ -33,6 +33,9 @@ _VOLATILE_METADATA_FIELDS = frozenset(
         "filed_at",
         "updated_at",
         "date",
+        # Backends stamp ``last_modified`` from ``filed_at`` on add/upsert (upstream);
+        # it is as volatile as the ``filed_at`` it is derived from.
+        "last_modified",
         MCP_SEMANTIC_METADATA_HASH,
     }
 )

@@ -6,19 +6,19 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import pytest  # noqa: E402
-
-from mempalace.mine_progress import MineProgressJournal, load_source_manifest  # noqa: E402
-from mempalace.mine_refresh import PrefixRefreshJournal  # noqa: E402
-from mempalace.miner import mine  # noqa: E402
-from mempalace.write_receipts import ReceiptStore, sha256_bytes  # noqa: E402
-from test_mine_refresh import (  # noqa: E402
+import pytest
+from test_mine_refresh import (
     _assert_recovered_fixture,
     _hard_crash_refresh,
     _interrupted,
     _resume,
 )
-from test_mine_refresh_recovery_interleavings import _hard_crash_followup_prepared  # noqa: E402
+from test_mine_refresh_recovery_interleavings import _hard_crash_followup_prepared
+
+from mempalace.mine_progress import MineProgressJournal, load_source_manifest
+from mempalace.mine_refresh import PrefixRefreshJournal
+from mempalace.miner import mine
+from mempalace.write_receipts import ReceiptStore, sha256_bytes
 
 
 def test_grok_five_step_prepared_rewrite_sequence(tmp_path, monkeypatch):

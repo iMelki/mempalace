@@ -46,8 +46,8 @@ from mempalace.write_receipts import (
     ReceiptStore,
     canonical_source_locator,
     purge_managed_source_snapshot,
-    rollback_managed_source_rows,
     require_managed_receipts,
+    rollback_managed_source_rows,
     sha256_bytes,
     shared_receipt_projection,
     snapshot_managed_source_rows,
@@ -320,7 +320,7 @@ def test_multi_chunk_receipt_is_atomic_content_bound_and_represented(tmp_path):
     palace, store, run = _store_and_run(tmp_path)
     collection = _MemoryCollection()
 
-    drawers, _ = process_file(
+    drawers, _, _skip = process_file(
         source,
         project,
         collection,
@@ -375,7 +375,7 @@ def test_unchanged_rerun_reuses_verified_manifest_without_writes(tmp_path):
     writes_after_first = collection.upsert_calls
     updates_after_first = collection.update_calls
     second_run = store.create_run(caller="test-runner", mode="test", config={"pipeline": "same"})
-    drawers, _ = process_file(receipt_run=second_run, **kwargs)
+    drawers, _, _skip = process_file(receipt_run=second_run, **kwargs)
     second = _current_for_path(store, source)
 
     assert drawers == 0
@@ -566,9 +566,11 @@ def test_changed_project_source_to_zero_output_purges_prior_and_legacy_rows(tmp_
         },
     )
 
-    source.write_text("now tiny", encoding="utf-8")
+    source.write_text(
+        "   \n", encoding="utf-8"
+    )  # upstream now files short text; only blank text yields no drawers
     second_run = store.create_run(caller="test-runner", mode="test", config={"pipeline": "same"})
-    drawers, _ = process_file(receipt_run=second_run, **kwargs)
+    drawers, _, _skip = process_file(receipt_run=second_run, **kwargs)
     second = _current_for_path(store, source)
 
     assert drawers == 0
@@ -841,7 +843,9 @@ def test_zero_output_conversation_has_exact_sentinel_identity(tmp_path):
     source_dir = tmp_path / "conversations"
     source_dir.mkdir()
     source = source_dir / "empty.txt"
-    source.write_text("too short", encoding="utf-8")
+    source.write_text(
+        "   \n", encoding="utf-8"
+    )  # upstream now files short text; only blank text yields no drawers
     _, store, run = _store_and_run(
         tmp_path,
         mode="conversations:exchange",
@@ -1006,7 +1010,9 @@ def test_changed_conversation_to_zero_output_replaces_every_prior_row(tmp_path):
         },
     )
 
-    source.write_text("now tiny", encoding="utf-8")
+    source.write_text(
+        "   \n", encoding="utf-8"
+    )  # upstream now files short text; only blank text yields no drawers
     second_run = store.create_run(
         caller="test-runner",
         mode="conversations:exchange",
@@ -2989,7 +2995,9 @@ def test_alias_rewrite_and_zero_output_purge_use_one_canonical_source_key(tmp_pa
         document, metadata = collection.rows[item_id]
         collection.rows[item_id] = (document, {**metadata, "source_file": str(alias)})
 
-    source.write_text("tiny", encoding="utf-8")
+    source.write_text(
+        "   \n", encoding="utf-8"
+    )  # upstream now files short text; only blank text yields no drawers
     second_run = store.create_run(
         caller="test-runner",
         mode="conversations:exchange",

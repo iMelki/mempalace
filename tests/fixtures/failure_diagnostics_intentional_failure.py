@@ -13,4 +13,4 @@ def test_intentionally_fails_after_a_mine_lock_attempt():
 
     with mine_lock("logical://fixture/failure-diagnostics"):
         pass
-    assert False, "synthetic-private-fixture-value"
+    raise AssertionError("synthetic-private-fixture-value")

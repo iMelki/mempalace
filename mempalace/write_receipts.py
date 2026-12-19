@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
+from . import paths
 from .palace_identity import PalaceIdentity, PalaceIdentityError, capture_palace_identity
 from .version import __version__
 
@@ -121,6 +122,13 @@ _LEGACY_UNREADABLE_SCHEMA = "mempalace-legacy-receipt-unreadable/v1"
 _MANAGED_WRITE_READBACK_INITIAL_RETRY_SECONDS = 0.01
 _MANAGED_WRITE_READBACK_MAX_RETRY_SECONDS = 0.25
 _MANAGED_WRITE_READBACK_BACKOFF = 2.0
+# Palace keys with a managed write scope open somewhere in this process. Upstream made
+# ``mine_palace_lock`` re-entrant per process (so an MCP worker thread can write while the
+# writer lease is held on another thread); a managed scope stays exclusive per palace, so
+# a second context (another thread) opening one while the first is live is refused.
+_ACTIVE_MANAGED_SCOPES: set = set()
+_ACTIVE_MANAGED_SCOPES_GUARD = threading.Lock()
+
 _MANAGED_WRITE_SCOPE: ContextVar[Optional["_ManagedWriteScope"]] = ContextVar(
     "mempalace_managed_write_scope",
     default=None,
@@ -203,18 +211,35 @@ def managed_write_scope(
                 f"directory the scope was opened on ({identity.path})."
             )
         resolved = Path(locked.path)
-        state = _ManagedWriteScope(
-            authority=_MANAGED_WRITE_AUTHORITY,
-            palace_path=resolved,
-            nonce=object(),
-            file_id=locked.file_id,
-            identity=locked,
-        )
-        token = _MANAGED_WRITE_SCOPE.set(state)
+        from .palace import MineAlreadyRunning, mine_palace_lock
+
+        # Only the real palace lock is re-entrant per process; a caller that supplies
+        # its own lock factory owns the exclusion it provides.
+        scope_key = locked.key if lock_factory is mine_palace_lock else None
+        if scope_key is not None:
+            with _ACTIVE_MANAGED_SCOPES_GUARD:
+                if scope_key in _ACTIVE_MANAGED_SCOPES:
+                    raise MineAlreadyRunning(
+                        f"another managed write is already running against {resolved}"
+                    )
+                _ACTIVE_MANAGED_SCOPES.add(scope_key)
         try:
-            yield state
+            state = _ManagedWriteScope(
+                authority=_MANAGED_WRITE_AUTHORITY,
+                palace_path=resolved,
+                nonce=object(),
+                file_id=locked.file_id,
+                identity=locked,
+            )
+            token = _MANAGED_WRITE_SCOPE.set(state)
+            try:
+                yield state
+            finally:
+                _MANAGED_WRITE_SCOPE.reset(token)
         finally:
-            _MANAGED_WRITE_SCOPE.reset(token)
+            if scope_key is not None:
+                with _ACTIVE_MANAGED_SCOPES_GUARD:
+                    _ACTIVE_MANAGED_SCOPES.discard(scope_key)
 
 
 def _identity_of(palace_path) -> Optional[PalaceIdentity]:
@@ -273,9 +298,19 @@ def sha256_bytes(data: bytes) -> str:
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
 
 
+def document_bytes(text: str) -> bytes:
+    """Encode stored document text for hashing.
+
+    A stray source byte is stored as a lone surrogate (RFC 002 surrogateescape
+    decode). ``surrogatepass`` keeps such text hashable and is byte-identical
+    to plain UTF-8 for every valid string, so existing receipts still match.
+    """
+    return text.encode("utf-8", "surrogatepass")
+
+
 def sha256_text(value: str) -> str:
     """Hash UTF-8 text with an unambiguous SHA-256 tag."""
-    return sha256_bytes(value.encode("utf-8"))
+    return sha256_bytes(document_bytes(value))
 
 
 def version_hash(version: str) -> str:
@@ -320,7 +355,7 @@ def output_identity(
     _require_text(collection, "output collection")
     _require_text(kind, "output kind")
     _require_uuid(producer_receipt_id, "producer receipt id")
-    raw = content if isinstance(content, bytes) else content.encode("utf-8")
+    raw = content if isinstance(content, bytes) else document_bytes(content)
     return {
         "collection": collection,
         "id": item_id,
@@ -355,7 +390,7 @@ def stamp_output_metadata(
     stamped[META_SOURCE_IDENTITY] = session.source["identity"]
     stamped[META_SOURCE_CONTENT_HASH] = session.source["content_hash"]
     stamped[META_SOURCE_VERSION_HASH] = session.source["version_hash"]
-    raw = content if isinstance(content, bytes) else content.encode("utf-8")
+    raw = content if isinstance(content, bytes) else document_bytes(content)
     stamped[META_OUTPUT_CONTENT_HASH] = sha256_bytes(raw)
     return stamped
 
@@ -470,7 +505,7 @@ class ReceiptStore:
         self.root = (
             Path(receipt_root).expanduser().resolve()
             if receipt_root is not None
-            else self.palace_path / ".mempalace" / "write-receipts" / "v1"
+            else self.palace_path / paths.DIRNAME / "write-receipts" / "v1"
         )
         self.clock = clock
         self.events_dir = self.root / "events"
@@ -1028,7 +1063,7 @@ class ReceiptStore:
                 event,
                 immutable=True,
                 durable=True,
-                durability_anchor=self.palace_path / ".mempalace",
+                durability_anchor=self.palace_path / paths.DIRNAME,
             )
             _validate_durable_publication_proof(path, event, proof)
         else:
@@ -1044,7 +1079,7 @@ class ReceiptStore:
         try:
             _ensure_private_dir_durable_chain(
                 path.parent,
-                anchor=self.palace_path / ".mempalace",
+                anchor=self.palace_path / paths.DIRNAME,
             )
             digest = _flush_and_verify_published_file(path, expected)
             if os.name == "nt":
@@ -1133,7 +1168,7 @@ class ReceiptStore:
             payload,
             immutable=True,
             durable=True,
-            durability_anchor=self.palace_path / ".mempalace",
+            durability_anchor=self.palace_path / paths.DIRNAME,
         )
         expected_bytes = _canonical_json_bytes(_jsonable(payload)) + b"\n"
         if (
@@ -1357,7 +1392,7 @@ class ReceiptStore:
                     payload,
                     immutable=True,
                     durable=True,
-                    durability_anchor=self.palace_path / ".mempalace",
+                    durability_anchor=self.palace_path / paths.DIRNAME,
                 )
             except Exception:
                 _LOGGER.exception("failed to republish recovery after delete-sync uncertainty")
@@ -2020,6 +2055,11 @@ def write_receipted_collection_batch(
             kind=kind,
         )
         metadata["source_file"] = canonical
+        # The backends stamp ``last_modified`` from ``filed_at`` on every
+        # add/upsert. Apply the same rule here so the exact
+        # readback below compares against what is actually stored.
+        if metadata.get("filed_at") and not metadata.get("last_modified"):
+            metadata["last_modified"] = metadata["filed_at"]
         stamped.append(stamp_output_metadata(metadata, session, document))
 
     call_kwargs = dict(kwargs)
@@ -2201,7 +2241,7 @@ def _rebind_managed_source_snapshot(
             META_SOURCE_VERSION_HASH: session.source["version_hash"],
             META_OUTPUT_CONTENT_HASH: output["content_hash"],
         }
-        if sha256_bytes(document.encode("utf-8")) != output["content_hash"] or any(
+        if sha256_bytes(document_bytes(document)) != output["content_hash"] or any(
             metadata.get(key) != value for key, value in required.items()
         ):
             raise ReceiptRecoveryError("unchanged source row does not match reused receipt")
@@ -2649,7 +2689,7 @@ def _collection_rows_for_ids_once(
     rows: dict[str, tuple[str, dict, Optional[tuple[Any, ...]]]] = {}
     for start in range(0, len(item_ids), 1000):
         expected = item_ids[start : start + 1000]
-        result = collection.get(ids=expected, include=["documents", "metadatas"])
+        result = _managed_get(collection, ids=expected, include=["documents", "metadatas"])
         try:
             ids = list(result.get("ids") or [])
             documents = list(result.get("documents") or [])
@@ -2992,7 +3032,7 @@ def _delete_filter_for_validated_row(row: _ValidatedCollectionRow) -> Optional[d
         conditions.append({META_OUTPUT_CONTENT_HASH: content_hash})
         if not row.document and not hmac.compare_digest(
             content_hash,
-            sha256_bytes(row.document.encode("utf-8")),
+            sha256_bytes(document_bytes(row.document)),
         ):
             raise ReceiptRecoveryError(
                 "stale content hash on empty row cannot be content-bound for conditional deletion"
@@ -3002,7 +3042,7 @@ def _delete_filter_for_validated_row(row: _ValidatedCollectionRow) -> Optional[d
             "legacy empty row cannot be content-bound for conditional deletion"
         )
     if content_hash is not None and not hmac.compare_digest(
-        content_hash, sha256_bytes(row.document.encode("utf-8"))
+        content_hash, sha256_bytes(document_bytes(row.document))
     ):
         # The stored hash is not the hash of the stored document, so a writer that
         # changes the document without touching metadata would still satisfy the filter.
@@ -3737,6 +3777,12 @@ def _purge_validated_rows(
             _LOGGER.warning("%s", note)
             if hasattr(exc, "add_note"):
                 exc.add_note(note)
+            try:
+                # Callers that count a failed stale purge as a per-source error
+                # (upstream contract) need to know nothing changed.
+                exc.mempalace_purge_rolled_back = True
+            except AttributeError:
+                pass
             raise
         recorded = _record_restore_failure(capability, unverified)
         outcome = (
@@ -3908,9 +3954,25 @@ def _verify_committed_rewrite_state(
 def _palace_path_from_recovery_path(path: Path) -> Path:
     resolved = path.expanduser().resolve()
     for parent in resolved.parents:
-        if parent.name == ".mempalace":
+        if parent.name == paths.DIRNAME:
             return parent.parent
     raise ReceiptRecoveryError("recovery path is outside a palace journal")
+
+
+def _managed_get(collection: Any, **kwargs: Any) -> Any:
+    """``collection.get`` where a not-yet-created collection reads as empty.
+
+    Qdrant and pgvector create a collection on its first vector write (the
+    dimension is unknown before); until then a read raises
+    ``CollectionNotInitializedError``. Such a collection holds no rows, which
+    is what the managed writer's pre-write reads must see.
+    """
+    from .backends.base import CollectionNotInitializedError
+
+    try:
+        return collection.get(**kwargs)
+    except CollectionNotInitializedError:
+        return {"ids": [], "documents": [], "metadatas": [], "embeddings": []}
 
 
 def _collection_ids_for_where(collection: Any, where: Mapping[str, Any]) -> list[str]:
@@ -3918,7 +3980,7 @@ def _collection_ids_for_where(collection: Any, where: Mapping[str, Any]) -> list
     seen: set[str] = set()
     offset = 0
     while True:
-        result = collection.get(where=dict(where), limit=1000, offset=offset, include=[])
+        result = _managed_get(collection, where=dict(where), limit=1000, offset=offset, include=[])
         try:
             page = result.get("ids") or []
         except (AttributeError, TypeError, ValueError) as exc:
@@ -4630,11 +4692,11 @@ def _receipt_state_exists(root: Path) -> bool:
 def _load_or_create_identity_key(path: Path, *, require_existing: bool) -> bytes:
     try:
         key = path.read_bytes()
-    except FileNotFoundError:
+    except FileNotFoundError as err:
         if require_existing:
             raise ReceiptIdentityError(
                 "receipt identity key is missing while receipt state already exists"
-            )
+            ) from err
         key = secrets.token_bytes(32)
         _ensure_private_dir(path.parent)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -4709,9 +4771,11 @@ def _atomic_write_json(
         if immutable:
             try:
                 os.link(str(temp_path), str(path))
-            except FileExistsError:
+            except FileExistsError as err:
                 if path.read_bytes() != data:
-                    raise ReceiptConflictError(f"immutable receipt already exists: {path.name}")
+                    raise ReceiptConflictError(
+                        f"immutable receipt already exists: {path.name}"
+                    ) from err
             except OSError as exc:
                 raise ReceiptError(f"create-only receipt publication failed: {path.name}") from exc
         else:
@@ -4765,9 +4829,11 @@ def _publish_durable_file(
         elif immutable:
             try:
                 os.link(str(temp_path), str(path))
-            except FileExistsError:
+            except FileExistsError as err:
                 if path.read_bytes() != data:
-                    raise ReceiptConflictError(f"immutable receipt already exists: {path.name}")
+                    raise ReceiptConflictError(
+                        f"immutable receipt already exists: {path.name}"
+                    ) from err
         else:
             os.replace(str(temp_path), str(path))
 

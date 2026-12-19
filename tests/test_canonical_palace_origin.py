@@ -380,7 +380,9 @@ def fake_chroma(monkeypatch):
 
     monkeypatch.setattr(chroma_module.chromadb, "PersistentClient", build)
     monkeypatch.setattr(ChromaBackend, "_prepare_palace_for_open", staticmethod(lambda _p: None))
-    monkeypatch.setattr(ChromaBackend, "_resolve_embedding_function", staticmethod(lambda: None))
+    monkeypatch.setattr(
+        ChromaBackend, "_resolve_embedding_function", staticmethod(lambda **_: None)
+    )
     monkeypatch.setattr(chroma_module, "_pin_hnsw_threads", lambda _collection: None)
     return clients
 

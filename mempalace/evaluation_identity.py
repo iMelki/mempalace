@@ -15,7 +15,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
 
-
 EVALUATION_CORPUS_MANIFEST_SCHEMA = "mempalace-evaluation-corpus-manifest/v1"
 CORPUS_GENERATION_SCHEMA = "mempalace-corpus-generation/v1"
 _SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}\Z", re.ASCII)

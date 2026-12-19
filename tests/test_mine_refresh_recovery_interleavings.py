@@ -6,18 +6,18 @@ import sys
 from pathlib import Path
 
 import pytest
+from test_mine_refresh import (
+    _assert_recovered_fixture,
+    _hard_crash_refresh,
+    _interrupt_recovery_publication,
+    _interrupted,
+    _resume,
+)
 
 from mempalace.mine_progress import MineProgressJournal, load_source_manifest
 from mempalace.mine_refresh import PrefixRefreshJournal, _snapshot_item
 from mempalace.miner import mine
 from mempalace.write_receipts import ReceiptStore
-from test_mine_refresh import (
-    _assert_recovered_fixture,
-    _hard_crash_refresh,
-    _interrupted,
-    _interrupt_recovery_publication,
-    _resume,
-)
 
 
 def _hard_crash_followup_prepared(fixture):

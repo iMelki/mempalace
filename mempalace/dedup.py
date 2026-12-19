@@ -69,9 +69,9 @@ import time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
+from . import paths
 from .backends.chroma import ChromaBackend
-from .palace import exit_75_when_write_locked, writes_under_palace_lock
-
+from .palace import drawers_removed, exit_75_when_write_locked, writes_under_palace_lock
 
 COLLECTION_NAME = "mempalace_drawers"
 # Cosine DISTANCE threshold (not similarity). Lower = stricter.
@@ -109,7 +109,7 @@ RULE = "-" * 55
 BACKUP_RECEIPT_SCHEMA = "knowledge-backup-generation-receipt.v1"
 BACKUP_ARCHIVE_GLOB = "palace-*.tar.gz"
 DEFAULT_BACKUP_MAX_AGE_DAYS = 2
-DEFAULT_BACKUP_DIR = os.path.join(os.path.expanduser("~"), ".mempalace", "backups")
+DEFAULT_BACKUP_DIR = str(paths.state_path("backups"))
 # Fractional-second component of an ISO-8601 timestamp, for _parse_iso8601().
 _FRACTIONAL_SECONDS_RE = re.compile(r"(\.\d+)")
 
@@ -121,7 +121,7 @@ def _get_palace_path():
 
         return MempalaceConfig().palace_path
     except Exception:
-        return os.path.join(os.path.expanduser("~"), ".mempalace", "palace")
+        return str(paths.state_path("palace"))
 
 
 def _progress_tick(label, done, total):
@@ -269,7 +269,7 @@ def dedup_source_group(
     kept = []
     to_delete = []
 
-    for did, doc, meta in items:
+    for did, doc, _meta in items:
         # try/finally so the early-out branches below (empty/short documents)
         # still report, otherwise a group of short drawers would look stalled.
         try:
@@ -1047,6 +1047,7 @@ def apply_same_filename_dedup(
             status = "applied"
             for i in range(0, len(plan["delete_ids"]), 500):
                 col.delete(ids=plan["delete_ids"][i : i + 500])
+            drawers_removed(palace_path, aaak_ids=plan["delete_ids"])
             deleted = len(plan["delete_ids"])
             print(f"\n  Deleted {deleted:,} redundant drawers across {plan['sets_count']:,} sets.")
 
@@ -1273,6 +1274,9 @@ def dedup_palace(
         kept, deleted = dedup_source_group(
             col, drawer_ids, threshold, dry_run, progress_cb=progress_cb
         )
+        if deleted and not dry_run:
+            # Upstream drawers_removed: purge AAAK summaries of deleted drawers.
+            drawers_removed(palace_path, aaak_ids=deleted)
         total_kept += len(kept)
         total_deleted += len(deleted)
 
