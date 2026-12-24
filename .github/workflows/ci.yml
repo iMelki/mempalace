@@ -24,12 +24,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Runners: self-hosted only (owner's decision, 2026-12-24). This repo is public, so
+# pull_request jobs run only for branches in this repo, never for outside forks,
+# which must not reach a self-hosted machine.
+permissions:
+  contents: read
+
 jobs:
   test-linux:
-    if: github.event_name != 'pull_request' || github.head_ref != 'dev'
-    # ubuntu-latest moved to 26.04, where setup-python has no 3.9 build; pyproject
-    # still declares requires-python >=3.9, so keep 3.9 on an image that has it.
-    runs-on: ubuntu-24.04
+    if: github.event_name != 'pull_request' || (github.head_ref != 'dev' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, mempalace]
     strategy:
       matrix:
         python-version: ["3.9", "3.11", "3.13"]
@@ -43,8 +47,8 @@ jobs:
       - run: python -m pytest tests/ -v --ignore=tests/benchmarks --cov=mempalace --cov-report=term-missing --cov-fail-under=80 --durations=10
 
   test-windows:
-    if: github.event_name != 'pull_request' || github.head_ref != 'dev'
-    runs-on: windows-latest
+    if: github.event_name != 'pull_request' || (github.head_ref != 'dev' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, windows, mempalace]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -55,8 +59,8 @@ jobs:
       - run: python -m pytest tests/ -v --ignore=tests/benchmarks --cov=mempalace --cov-report=term-missing --cov-fail-under=80 --durations=10
 
   test-macos:
-    if: github.event_name != 'pull_request' || github.head_ref != 'dev'
-    runs-on: macos-latest
+    if: github.event_name != 'pull_request' || (github.head_ref != 'dev' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, macos, mempalace]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -66,8 +70,8 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: python -m pytest tests/ -v --ignore=tests/benchmarks --cov=mempalace --cov-report=term-missing --cov-fail-under=80 --durations=10
   lint:
-    if: github.event_name != 'pull_request' || github.head_ref != 'dev'
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || (github.head_ref != 'dev' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, mempalace]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6

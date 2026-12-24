@@ -14,7 +14,9 @@ on:
 
 jobs:
   check-versions:
-    runs-on: ubuntu-latest
+    # Self-hosted only; outside fork PRs never reach the runner.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, mempalace]
     steps:
       - uses: actions/checkout@v6
 
