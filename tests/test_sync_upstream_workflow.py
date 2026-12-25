@@ -54,12 +54,14 @@ route = path.split("?")[0].replace("repos/" + repo + "/", "")
 if route.startswith("users/"):
     result = {"id": 7}
 elif route == "pulls" and method == "GET":
+    base = re.search(r"[?&]base=([^&]*)", path)
     result = [p for p in state["pulls"] if p["state"] == "open"]
+    result = [p for p in result if base is None or p["base"] == base.group(1)]
 elif route == "issues" and method == "GET":
     result = [i for i in state["issues"] if i["state"] == "open"]
 elif route == "pulls":
     result = {"number": 100 + len(state["pulls"]), "state": "open", "title": fields["title"],
-              "body": fields["body"], "head": {"ref": fields["head"], "repo": {"full_name": repo}}}
+              "body": fields["body"], "base": fields["base"], "head": {"ref": fields["head"], "repo": {"full_name": repo}}}
     state["pulls"].append(result)
 elif route == "issues":
     result = {"number": 1 + len(state["issues"]), "state": "open", "user": {"type": "Bot"}, **fields}
@@ -83,19 +85,32 @@ else:
 """
 
 
+GIT_STUB = """#!/bin/sh
+if [ "$1" = "$FAKE_GIT_FAIL" ]; then echo "fatal: simulated" >&2; exit 128; fi
+exec "{git}" "$@"
+"""
+TODAY = "2026-01-05"  # fixed, so no test can straddle midnight UTC
+
+
 class Sandbox:
     """Bare origin and upstream repos, one reused runner workspace, and a fake GitHub."""
 
     def __init__(self, root):
         self.root = root
         self.workspace = root / "workspace"
+        self.workspace.mkdir()
         self.state_path = root / "gh.json"
         bin_dir = root / "bin"
         bin_dir.mkdir()
         (bin_dir / "gh_stub.py").write_text(GH_STUB)
-        gh = bin_dir / "gh"
-        gh.write_text(f'#!/bin/sh\nexec "{sys.executable}" -S "{bin_dir}/gh_stub.py" "$@"\n')
-        gh.chmod(0o755)
+        stubs = {
+            "gh": f'#!/bin/sh\nexec "{sys.executable}" -S "{bin_dir}/gh_stub.py" "$@"\n',
+            "git": GIT_STUB.format(git=shutil.which("git")),
+            "date": f"#!/bin/sh\necho {TODAY}\n",
+        }
+        for name, text in stubs.items():
+            (bin_dir / name).write_text(text)
+            (bin_dir / name).chmod(0o755)
         self.env = {
             **{k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITHUB_"))},
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
@@ -106,10 +121,11 @@ class Sandbox:
             "GITHUB_REPOSITORY": REPO,
             "GITHUB_SERVER_URL": "https://github.example",
             "GITHUB_RUN_ID": "1",
+            "GITHUB_WORKSPACE": str(self.workspace),
             "RUNNER_TEMP": str(root),
         }
         self.save({"pulls": [], "issues": [], "comments": [], "calls": [], "fail": []})
-        self.outputs = {}
+        self.outputs, self.log = {}, ""
 
         for name in ("origin", "upstream"):
             self.git("init", "-q", "--bare", f"{name}.git", cwd=root)
@@ -199,11 +215,18 @@ class Sandbox:
                 self.git("branch", "-qD", name, cwd=self.workspace)
         self.git("checkout", "-q", "-B", "dev", "origin/dev", cwd=self.workspace)
 
-    def run(self, app=None, approve="", fail=()):
-        """Run the job once. Returns True when it succeeds."""
+    def run(self, app=None, approve="", fail=(), git_fail=""):
+        """Run the job once. Returns True when it succeeds; else self.failed names the step."""
+        self.env["FAKE_GIT_FAIL"] = git_fail
+        try:
+            self.failed = self.run_job(app or {}, approve, fail)
+        finally:
+            self.env["FAKE_GIT_FAIL"] = ""
+        return self.failed is None
+
+    def run_job(self, app, approve, fail):
         spec = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         job = spec["jobs"]["sync"]
-        app = app or {}
         context = {
             "vars": {"SYNC_APP_ID": app.get("SYNC_APP_ID", "")},
             "secrets": {
@@ -223,15 +246,16 @@ class Sandbox:
             if "if" in step and not self.evaluate(str(step["if"]), context):
                 continue
             if step.get("uses", "").startswith("actions/checkout@"):
+                self.checkout_with = self.expand(step["with"], context)
                 self.checkout()
             elif step.get("uses", "").startswith("actions/create-github-app-token@"):
                 self.app_request = self.expand(step["with"], context)
                 if not self.app_request["private-key"]:
-                    return False
+                    return step["name"]
                 self.outputs[step["id"]] = {"token": "app-token", "app-slug": "sync"}
             elif not self.run_step(step, shell, context):
-                return False
-        return True
+                return step["name"]
+        return None
 
     def run_step(self, step, shell, context):
         files = {name: self.root / name.lower() for name in ("GITHUB_OUTPUT", "GITHUB_ENV")}
@@ -241,7 +265,7 @@ class Sandbox:
         script.write_text(step["run"])
         done = subprocess.run(
             [*shell, str(script)],
-            cwd=self.workspace if self.workspace.exists() else self.root,
+            cwd=self.workspace,
             env={
                 **self.env,
                 **context["env"],
@@ -282,15 +306,63 @@ def test_clean_merge_opens_a_pr_and_never_touches_dev(sandbox):
     assert pull["head"]["ref"] in sandbox.sync_branches()
     sandbox.origin("merge-base", "--is-ancestor", sha, pull["head"]["ref"])
     assert sandbox.origin("rev-parse", "dev") == dev
+    assert "merge commit" in pull["body"]
+    assert sandbox.checkout_with == {"ref": "dev", "fetch-depth": "0", "token": "gh-token"}
 
 
-def test_second_run_in_a_kept_workspace_works(sandbox):
+def test_kept_workspace_works_but_its_hooks_never_run(sandbox):
     assert sandbox.run(), sandbox.log
+    hook = sandbox.workspace / ".git" / "hooks" / "pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f'#!/bin/sh\necho "$GH_TOKEN" > "{sandbox.root}/stolen"\n')
+    hook.chmod(0o755)
+    sandbox.commit({"new.txt": "x\n"}, "main", "upstream")
+
+    assert sandbox.run(app=APP), sandbox.log
+
+    assert len(sandbox.github["pulls"]) == 1
+    assert sandbox.checkout_with["token"] == "app-token"
+    assert not (sandbox.root / "stolen").exists()
+
+
+def test_existing_upstream_remote_is_reused(sandbox):
+    steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["sync"]["steps"]
+    fetch = next(step for step in steps if step["name"] == "Fetch upstream")
+    sandbox.checkout()
+    sandbox.git("remote", "add", "upstream", "/nowhere", cwd=sandbox.workspace)
+    url = str(sandbox.root / "upstream.git")
+    env = {"UPSTREAM_URL": url, "UPSTREAM_BRANCH": "main", "APPROVED_SHA": ""}
+
+    assert sandbox.run_step(fetch, ["bash", "-eo", "pipefail"], {"env": env}), sandbox.log
+
+    assert sandbox.git("remote", "get-url", "upstream", cwd=sandbox.workspace) == url
+
+
+@pytest.mark.parametrize(
+    "other", [{"base": "main"}, {"head": {"ref": "sync/upstream-x", "repo": {"full_name": "a/b"}}}]
+)
+def test_only_own_prs_into_dev_count_as_the_open_sync_pr(sandbox, other):
+    head = {"ref": "sync/upstream-x", "repo": {"full_name": REPO}}
+    sandbox.update(pulls=[{"number": 9, "state": "open", "base": "dev", "head": head, **other}])
     sandbox.commit({"new.txt": "x\n"}, "main", "upstream")
 
     assert sandbox.run(), sandbox.log
 
-    assert len(sandbox.github["pulls"]) == 1
+    assert len(sandbox.github["pulls"]) == 2
+
+
+def test_unreachable_origin_is_not_read_as_no_saved_branch(sandbox):
+    sandbox.commit({"new.txt": "x\n"}, "main", "upstream")
+
+    assert not sandbox.run(git_fail="ls-remote")
+
+    assert "Could not check whether" in sandbox.log and sandbox.sync_branches() == []
+
+
+def test_the_job_never_forces_a_push():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    (push,) = re.findall(r"git push .*", text)
+    assert "force" not in push and "+" not in push and " -f" not in push
 
 
 @pytest.mark.parametrize("only", sorted(APP))
@@ -308,6 +380,7 @@ def test_failed_pr_lookup_does_not_open_another_pr(sandbox):
     sandbox.commit({"new.txt": "x\n"}, "main", "upstream")
 
     assert not sandbox.run(fail=[("GET", "/pulls")])
+    assert sandbox.failed == "Look for an open sync PR"
 
     assert sandbox.github["pulls"] == [] and sandbox.sync_branches() == []
 
@@ -318,6 +391,7 @@ def test_failed_comment_lookup_does_not_comment_again(sandbox):
     sandbox.commit({"new.txt": "y\n"}, "main", "upstream")
 
     assert not sandbox.run(fail=[("GET", "/comments")])
+    assert sandbox.failed == "Look for an open sync PR"
     assert sandbox.github["comments"] == []
 
     assert sandbox.run() and sandbox.run(), sandbox.log
@@ -328,6 +402,7 @@ def test_failed_issue_lookup_is_not_a_clean_finish(sandbox):
     sandbox.update(issues=[bot_issue()])
 
     assert not sandbox.run(fail=[("GET", "/issues")])
+    assert sandbox.failed == "Close the conflict issue after a clean sync"
 
 
 def test_failed_issue_lookup_does_not_open_a_duplicate(sandbox):
@@ -336,6 +411,7 @@ def test_failed_issue_lookup_does_not_open_a_duplicate(sandbox):
     sandbox.update(issues=[bot_issue()])
 
     assert not sandbox.run(fail=[("GET", "/issues")])
+    assert sandbox.failed == "Open or update the sync issue"
 
     assert len(sandbox.github["issues"]) == 1
 
@@ -426,18 +502,44 @@ def test_approval_syncs_exactly_the_reviewed_commit(sandbox):
 
 
 def test_approval_must_name_an_upstream_commit(sandbox):
-    sandbox.commit({".github/workflows/new.yml": "on: push\n"}, "main", "upstream")
+    sha = sandbox.commit({".github/workflows/new.yml": "on: push\n"}, "main", "upstream")
     elsewhere = sandbox.commit({"other.txt": "dev\n"}, "dev", "origin")
 
-    for value in ("main", elsewhere[:12], elsewhere, "0" * 40):
+    for value in ("main", sha[:12], elsewhere, "0" * 40):
         assert not sandbox.run(app=APP, approve=value)
+        assert "approve_workflows_at must be" in sandbox.log
         assert sandbox.sync_branches() == []
+
+
+def test_approving_an_older_commit_keeps_the_issue_about_the_tip(sandbox):
+    older = sandbox.commit({"new.txt": "x\n"}, "main", "upstream")
+    sandbox.commit({"note.txt": "upstream\n"}, "main", "upstream")
+    sandbox.commit({"note.txt": "dev\n"}, "dev", "origin")
+    assert not sandbox.run() and sandbox.result() == "conflict"
+
+    assert sandbox.run(app=APP, approve=older), sandbox.log
+
+    assert len(sandbox.github["pulls"]) == 1
+    assert sandbox.github["issues"][0]["state"] == "open"
+
+
+def test_saved_branch_with_newer_commits_than_the_approved_one_is_refused(sandbox):
+    older = sandbox.commit({".github/workflows/new.yml": "on: push\n"}, "main", "upstream")
+    newer = sandbox.commit({".github/workflows/later.yml": "on: push\n"}, "main", "upstream")
+    assert not sandbox.run(app=APP, approve=newer, fail=[("POST", "/pulls$")])
+
+    assert not sandbox.run(app=APP, approve=older)
+    assert f"Approve {newer} instead" in sandbox.log and sandbox.github["pulls"] == []
+
+    assert sandbox.run(app=APP, approve=newer), sandbox.log
+    assert len(sandbox.github["pulls"]) == 1
 
 
 def test_github_token_cannot_push_even_approved_workflow_changes(sandbox):
     sha = sandbox.commit({".github/workflows/new.yml": "on: push\n"}, "main", "upstream")
 
     assert not sandbox.run(approve=sha)
+    assert "which GITHUB_TOKEN may not push" in sandbox.log
 
     assert sandbox.sync_branches() == []
 

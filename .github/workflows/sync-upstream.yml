@@ -15,13 +15,20 @@ name: Sync from Upstream
 # SYNC_APP_PRIVATE_KEY are set, the job runs as that GitHub App. The App needs
 # Contents, Pull requests, Issues and Workflows: read and write on this repo.
 # The token is limited to those, and gets Workflows only in an approved run.
-# Otherwise the job uses GITHUB_TOKEN, which can never push workflow changes
-# (merge those by hand) and which needs "Allow GitHub Actions to create and
-# approve pull requests" turned on to open the PR.
+# Otherwise the job uses GITHUB_TOKEN, with which it never pushes workflow
+# changes (merge those by hand) and which needs "Allow GitHub Actions to create
+# and approve pull requests" turned on to open the PR.
 #
 # CI: a PR opened by the App starts CI at once, so the upstream code and tests in
-# it run on the self-hosted runner before review. A PR opened with GITHUB_TOKEN
+# it run before review, on whatever runner CI uses. A PR opened with GITHUB_TOKEN
 # does not start CI until a person does.
+#
+# Runner: this job holds a write token. The workspace is emptied first, so files
+# left by another job are not used, but a process left running on the machine
+# could still reach the token. Do not run unreviewed PR code on the same runner.
+#
+# Merge sync PRs with a merge commit. After a squash or rebase, dev does not
+# contain the upstream commit, so the next run would offer the same changes again.
 #
 # Note: scheduled runs use the copy of this file on the default branch (main).
 # This version takes effect for the Monday cron only once it is on main.
@@ -57,7 +64,7 @@ env:
   ISSUE_MARKER: "<!-- sync-upstream:issue -->"
   APPROVED_SHA: ${{ inputs.approve_workflows_at }}
 
-# Naming bash turns on pipefail, so a failed `gh api` in a pipeline fails the step.
+# Naming bash turns on pipefail, so a failure inside a pipeline fails the step.
 defaults:
   run:
     shell: bash
@@ -75,6 +82,12 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Start from an empty workspace
+        run: |
+          # Checkout keeps .git/hooks and .git/config from earlier jobs on this
+          # runner, and a leftover hook would run with this job's token.
+          find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
 
       - name: Check the GitHub App configuration
         id: app_config
@@ -101,7 +114,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
-          # Empty means "not requested": GitHub then refuses unapproved workflow pushes.
+          # Empty means "not requested". A second barrier; the merge step does the check.
           permission-workflows: ${{ inputs.approve_workflows_at != '' && 'write' || '' }}
 
       - name: Check out dev
@@ -132,7 +145,7 @@ jobs:
 
       - name: Fetch upstream
         run: |
-          # A self-hosted workspace is reused, so the remote may already be there.
+          # Works whether or not the remote is already there.
           if git remote get-url upstream > /dev/null 2>&1; then
             git remote set-url upstream "$UPSTREAM_URL"
           else
@@ -149,6 +162,7 @@ jobs:
             sha=$APPROVED_SHA
           fi
           echo "UPSTREAM_SHA=$sha" >> "$GITHUB_ENV"
+          echo "UPSTREAM_TIP=$(git rev-parse "refs/remotes/upstream/$UPSTREAM_BRANCH")" >> "$GITHUB_ENV"
           echo "TODAY=$(date -u +%Y-%m-%d)" >> "$GITHUB_ENV"
 
       - name: Check whether dev already contains upstream
@@ -178,8 +192,6 @@ jobs:
           number=${pr%% *}
           ref=${pr#* }
           echo "found=true" >> "$GITHUB_OUTPUT"
-          echo "number=$number" >> "$GITHUB_OUTPUT"
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
           git fetch --no-tags origin "+refs/heads/$ref:refs/remotes/origin/$ref"
           if git merge-base --is-ancestor "$UPSTREAM_SHA" "origin/$ref"; then
             echo "Sync PR #$number ($ref) already contains upstream $UPSTREAM_SHA; nothing to do."
@@ -196,7 +208,7 @@ jobs:
           body="$marker
           Upstream \`$UPSTREAM_BRANCH\` has moved on to \`$UPSTREAM_SHA\` since this PR was opened, so the weekly sync did not open another one.
 
-          Merge or close this PR, then run the **Sync from Upstream** workflow again to pick up the newer upstream commits.
+          Merge or close this PR, then run the **Sync from Upstream** workflow again to pick up the newer upstream commits. If that run was approving workflow changes, set \`approve_workflows_at\` again.
 
           Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           gh api "repos/$GITHUB_REPOSITORY/issues/$number/comments" -f body="$body" > /dev/null
@@ -231,6 +243,16 @@ jobs:
           if [ "$status" -eq 0 ]; then
             echo "Reusing existing remote branch $branch."
             git fetch --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+            if [ -n "$APPROVED_SHA" ]; then
+              # An approval covers one commit, so the branch must not hold newer ones.
+              for common in $(git merge-base --all "origin/$branch" "$UPSTREAM_TIP"); do
+                if ! git merge-base --is-ancestor "$common" "$APPROVED_SHA" && \
+                    ! git merge-base --is-ancestor "$common" "origin/$BASE_BRANCH"; then
+                  echo "::error::$branch already holds upstream commits newer than $APPROVED_SHA. Approve $common instead, or delete $branch and re-run."
+                  exit 1
+                fi
+              done
+            fi
             git checkout -B "$branch" "origin/$branch"
             merge_commit "origin/$BASE_BRANCH" "Merge $BASE_BRANCH into $branch" stale_branch
           elif [ "$status" -eq 2 ]; then
@@ -272,8 +294,10 @@ jobs:
 
           The merge applied without conflicts. Review the upstream changes before merging.
 
+          **Use a merge commit, not squash or rebase.** Otherwise \`$BASE_BRANCH\` does not contain the upstream commit and the next sync offers the same changes again.
+
           $ci_note"
-          recover="the branch $BRANCH is pushed. A re-run on $TODAY (UTC) reuses it; after that, open its PR by hand or delete it."
+          recover="the branch $BRANCH is pushed. A re-run on $TODAY (UTC) with the same inputs reuses it; after that, open its PR by hand or delete it."
           if ! gh api "repos/$GITHUB_REPOSITORY/pulls" \
               -f head="$BRANCH" \
               -f base="$BASE_BRANCH" \
@@ -288,7 +312,8 @@ jobs:
           fi
 
       - name: Close the conflict issue after a clean sync
-        if: steps.check.outputs.up_to_date == 'true' || steps.merge.outputs.result == 'clean'
+        # Syncing an older, approved commit says nothing about the current upstream tip.
+        if: (steps.check.outputs.up_to_date == 'true' || steps.merge.outputs.result == 'clean') && env.UPSTREAM_SHA == env.UPSTREAM_TIP
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
         run: |
@@ -309,7 +334,7 @@ jobs:
           RESULT: ${{ steps.merge.outputs.result }}
         run: |
           files=$(sed 's/^/- `/; s/$/`/' "$RUNNER_TEMP/files.txt")
-          by_hand="merge it by hand on a \`${BRANCH_PREFIX}<date>\` branch off \`$BASE_BRANCH\` and open a PR into \`$BASE_BRANCH\`"
+          by_hand="merge it by hand on a \`${BRANCH_PREFIX}<date>\` branch off \`$BASE_BRANCH\` and open a PR into \`$BASE_BRANCH\`; merge that PR with a merge commit, not squash or rebase"
           case "$RESULT" in
             conflict)
               what="The weekly merge of \`MemPalace/mempalace\` \`$UPSTREAM_BRANCH\` (\`$UPSTREAM_SHA\`) into \`$BASE_BRANCH\` stopped on conflicts in these files:"
@@ -320,7 +345,7 @@ jobs:
               todo="Merge \`$BASE_BRANCH\` into \`$BRANCH\` by hand and open its PR, or delete \`$BRANCH\` and run **Sync from Upstream** again."
               ;;
             needs_approval)
-              what="\`MemPalace/mempalace\` \`$UPSTREAM_BRANCH\` (\`$UPSTREAM_SHA\`) merges cleanly into \`$BASE_BRANCH\` but changes these workflow files, so nothing was pushed:"
+              what="\`MemPalace/mempalace\` \`$UPSTREAM_BRANCH\` (\`$UPSTREAM_SHA\`) merges cleanly into \`$BASE_BRANCH\` but changes these workflow files, so this run pushed nothing:"
               todo="Actions could run them before the PR is reviewed. Read them at that commit first. Then either run **Sync from Upstream** with \`approve_workflows_at\` set to \`$UPSTREAM_SHA\` (needs the GitHub App), or $by_hand."
               ;;
           esac
@@ -351,6 +376,7 @@ jobs:
           case "$RESULT" in
             needs_approval) echo "::error::Upstream changes workflow files; see the '$ISSUE_TITLE' issue to review and approve them." ;;
             error) echo "::error::Upstream merge failed for a reason other than conflicts; see the merge step's log." ;;
+            stale_branch) echo "::error::The branch saved by an earlier run conflicts with $BASE_BRANCH; see the '$ISSUE_TITLE' issue." ;;
             *) echo "::error::Upstream merge has conflicts; see the '$ISSUE_TITLE' issue." ;;
           esac
           exit 1
