@@ -3,7 +3,7 @@ name: Sync from Upstream
 # Weekly merge of MemPalace/mempalace main into a review branch off dev.
 # Never pushes to main or dev: a clean merge becomes a PR into dev; a
 # conflicting merge opens (or updates) an issue listing the conflicted files,
-# and that issue is closed again by the next clean sync.
+# and that issue is closed again by the next clean sync of the upstream tip.
 #
 # Workflow changes wait for a person: a merge that changes .github/workflows/
 # is not pushed, because Actions could run the new definitions before anyone
@@ -23,9 +23,9 @@ name: Sync from Upstream
 # it run before review, on whatever runner CI uses. A PR opened with GITHUB_TOKEN
 # does not start CI until a person does.
 #
-# Runner: this job holds a write token. The workspace is emptied first, so files
-# left by another job are not used, but a process left running on the machine
-# could still reach the token. Do not run unreviewed PR code on the same runner.
+# Runner: this job holds a write token. The workspace is emptied first and git
+# hooks are off, but anything else an earlier job left on the machine (a process,
+# a file in the home directory) could still reach the token. Do not run unreviewed PR code on the same runner.
 #
 # Merge sync PRs with a merge commit. After a squash or rebase, dev does not
 # contain the upstream commit, so the next run would offer the same changes again.
@@ -130,6 +130,8 @@ jobs:
           APP_TOKEN: ${{ steps.app.outputs.token }}
           GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
         run: |
+          # Overrides a hooks path left in this runner user's own git config.
+          git config core.hooksPath /dev/null
           if [ -n "$APP_TOKEN" ]; then
             echo "USING_APP=true" >> "$GITHUB_ENV"
             user_id=$(gh api "users/${APP_SLUG}[bot]" --jq .id)
@@ -245,7 +247,8 @@ jobs:
             git fetch --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"
             if [ -n "$APPROVED_SHA" ]; then
               # An approval covers one commit, so the branch must not hold newer ones.
-              for common in $(git merge-base --all "origin/$branch" "$UPSTREAM_TIP"); do
+              commons=$(git merge-base --all "origin/$branch" "$UPSTREAM_TIP")
+              for common in $commons; do
                 if ! git merge-base --is-ancestor "$common" "$APPROVED_SHA" && \
                     ! git merge-base --is-ancestor "$common" "origin/$BASE_BRANCH"; then
                   echo "::error::$branch already holds upstream commits newer than $APPROVED_SHA. Approve $common instead, or delete $branch and re-run."
@@ -354,7 +357,7 @@ jobs:
 
           $files
 
-          $todo The next clean sync closes this issue.
+          $todo The next clean sync of the current upstream tip closes this issue.
 
           Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           numbers=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \

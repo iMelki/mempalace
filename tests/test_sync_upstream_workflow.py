@@ -325,6 +325,22 @@ def test_kept_workspace_works_but_its_hooks_never_run(sandbox):
     assert not (sandbox.root / "stolen").exists()
 
 
+def test_hooks_path_in_the_runner_users_git_config_is_ignored(sandbox):
+    hook = sandbox.root / "hooks" / "pre-push"
+    hook.parent.mkdir()
+    hook.write_text(f'#!/bin/sh\necho "$GH_TOKEN" > "{sandbox.root}/stolen"\n')
+    hook.chmod(0o755)
+    config = sandbox.root / "gitconfig"
+    config.write_text(f'[core]\n\thooksPath = "{hook.parent}"\n')
+    sandbox.commit({"new.txt": "x\n"}, "main", "upstream")
+    sandbox.env["GIT_CONFIG_GLOBAL"] = str(config)
+
+    assert sandbox.run(app=APP), sandbox.log
+
+    assert len(sandbox.github["pulls"]) == 1
+    assert not (sandbox.root / "stolen").exists()
+
+
 def test_existing_upstream_remote_is_reused(sandbox):
     steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["sync"]["steps"]
     fetch = next(step for step in steps if step["name"] == "Fetch upstream")
