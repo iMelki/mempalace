@@ -24,9 +24,12 @@ concurrency:
   cancel-in-progress: true
 
 # Runners: self-hosted Linux only (owner's decision, 2026-12-25). There are no Windows
-# or macOS jobs, so nothing here tests those systems. This repo is public, so
-# pull_request jobs run only for branches in this repo, never for outside forks,
-# which must not reach a self-hosted machine.
+# or macOS jobs, so nothing here tests those systems.
+#
+# This repo is public, and outside forks must not reach that machine. The `if:` below
+# skips their pull requests, but a fork can edit this file, so the real lock is the
+# repo setting "Require approval for all external contributors". Never approve a fork's
+# run without reading what it changes, .github/ above all.
 permissions:
   contents: read
 
@@ -34,8 +37,11 @@ jobs:
   test-linux:
     if: github.event_name != 'pull_request' || (github.head_ref != 'dev' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, mempalace]
+    timeout-minutes: 60
     strategy:
       matrix:
+        # setup-python has 3.9 builds only up to Ubuntu 24.04. pyproject still declares
+        # requires-python >=3.9, so the runner has to be on 22.04 or 24.04.
         python-version: ["3.9", "3.11", "3.13"]
     steps:
       - uses: actions/checkout@v6
@@ -43,18 +49,27 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: 'pip'
+      # The runner keeps its Python between jobs, so install into a throwaway venv.
+      - run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - run: pip install -e ".[dev]"
       - run: python -m pytest tests/ -v --ignore=tests/benchmarks --cov=mempalace --cov-report=term-missing --cov-fail-under=80 --durations=10
 
   lint:
     if: github.event_name != 'pull_request' || (github.head_ref != 'dev' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, mempalace]
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: 'pip'
+      # The runner keeps its Python between jobs, so install into a throwaway venv.
+      - run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - run: pip install "ruff>=0.15.9,<0.16"
       - run: ruff check .
       - run: ruff format --check .
