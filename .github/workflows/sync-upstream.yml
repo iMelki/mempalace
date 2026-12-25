@@ -9,7 +9,8 @@ on:
 jobs:
   sync:
     name: Sync fork main with MemPalace/mempalace
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, mempalace]
+    timeout-minutes: 15
     permissions:
       contents: write
 

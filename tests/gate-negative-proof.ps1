@@ -128,8 +128,9 @@ $ciPath = Join-Path $repoRoot '.github/workflows/ci.yml'
 $ciSha = Get-FileSha256 $ciPath
 $ciRequired = @(
     "github.head_ref != 'dev'",
-    'test-windows:',
-    'runs-on: windows-latest',
+    'github.event.pull_request.head.repo.full_name == github.repository',
+    'test-linux:',
+    'runs-on: [self-hosted, linux, mempalace]',
     'concurrency:'
 )
 Test-WorkflowContract -WorkflowPath $ciPath -Label 'ci' -RequiredSubstrings $ciRequired

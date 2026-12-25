@@ -21,7 +21,8 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, mempalace]
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -60,7 +61,8 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, mempalace]
+    timeout-minutes: 15
     permissions:
       pages: write
       id-token: write
