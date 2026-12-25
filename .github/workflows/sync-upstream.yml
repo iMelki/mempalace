@@ -2,11 +2,19 @@ name: Sync from Upstream
 
 # Weekly merge of MemPalace/mempalace main into a review branch off dev.
 # Never pushes to main or dev: a clean merge becomes a PR into dev; a
-# conflicting merge opens (or updates) an issue listing the conflicted files.
+# conflicting merge opens (or updates) an issue listing the conflicted files,
+# and that issue is closed again by the next clean sync.
 #
-# Note: pull requests created with GITHUB_TOKEN do not trigger other
-# workflows, so CI does not start on the sync PR by itself. Push a commit to
-# the branch, or close and reopen the PR, to run CI before merging.
+# Token: if the repository variable SYNC_APP_ID and the secret
+# SYNC_APP_PRIVATE_KEY are set, the job runs as that GitHub App. The App needs
+# Contents, Pull requests, Issues and Workflows: read and write on this repo.
+# Without them it falls back to GITHUB_TOKEN, which cannot push a merge that
+# changes .github/workflows/ (the job then fails and says so), and which needs
+# "Allow GitHub Actions to create and approve pull requests" turned on to open
+# the PR. PRs opened with GITHUB_TOKEN also do not start CI by themselves.
+#
+# Note: scheduled runs use the copy of this file on the default branch (main).
+# This version takes effect for the Monday cron only once it is on main.
 
 on:
   schedule:
@@ -27,101 +35,214 @@ env:
   UPSTREAM_URL: https://github.com/MemPalace/mempalace.git
   UPSTREAM_BRANCH: main
   BASE_BRANCH: dev
+  BRANCH_PREFIX: sync/upstream-
   ISSUE_TITLE: Upstream sync needs manual merge
 
 jobs:
   sync:
     name: Merge upstream main into a sync branch off dev
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, mempalace]
     steps:
+      - name: Check tools on the runner
+        run: |
+          for tool in git gh; do
+            if ! command -v "$tool" > /dev/null; then
+              echo "::error::'$tool' is not installed on this self-hosted runner; install it and re-run."
+              exit 1
+            fi
+          done
+
+      - name: Get a GitHub App token
+        id: app
+        if: vars.SYNC_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.SYNC_APP_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+
       - name: Check out dev
         uses: actions/checkout@v4
         with:
           ref: ${{ env.BASE_BRANCH }}
           fetch-depth: 0
+          token: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
+
+      - name: Choose token and identity
+        env:
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "$APP_TOKEN" ]; then
+            echo "USING_APP=true" >> "$GITHUB_ENV"
+            user_id=$(gh api "users/${APP_SLUG}[bot]" --jq .id)
+            git config user.name "${APP_SLUG}[bot]"
+            git config user.email "${user_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+            echo "Running as GitHub App ${APP_SLUG}."
+          else
+            echo "USING_APP=false" >> "$GITHUB_ENV"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            echo "::notice::SYNC_APP_ID is not set; using GITHUB_TOKEN (cannot push workflow changes)."
+          fi
 
       - name: Fetch upstream
         run: |
           git remote add upstream "$UPSTREAM_URL"
           git fetch --no-tags upstream "$UPSTREAM_BRANCH"
           echo "UPSTREAM_SHA=$(git rev-parse "upstream/$UPSTREAM_BRANCH")" >> "$GITHUB_ENV"
+          echo "TODAY=$(date -u +%Y-%m-%d)" >> "$GITHUB_ENV"
 
       - name: Check whether dev already contains upstream
         id: check
         run: |
           if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
             echo "up_to_date=true" >> "$GITHUB_OUTPUT"
-            echo "dev already contains upstream $UPSTREAM_SHA; nothing to do."
+            echo "dev already contains upstream $UPSTREAM_SHA; nothing to merge."
           else
             echo "up_to_date=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Skip when a sync PR is already open
+      - name: Look for an open sync PR
         id: open_pr
         if: steps.check.outputs.up_to_date == 'false'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
         run: |
-          count=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE_BRANCH&per_page=100" \
-            --jq '[.[] | select(.head.ref | startswith("sync/upstream-"))] | length')
-          if [ "$count" -gt 0 ]; then
-            echo "An upstream sync PR is already open; skipping."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
+          # All pages; only PRs whose head branch lives in this repo.
+          pr=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE_BRANCH&per_page=100" \
+            --jq ".[] | select(.head.repo.full_name == \"$GITHUB_REPOSITORY\" and (.head.ref | startswith(\"$BRANCH_PREFIX\"))) | \"\(.number) \(.head.ref)\"" \
+            | head -n 1)
+          if [ -z "$pr" ]; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          number=${pr%% *}
+          ref=${pr#* }
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          git fetch --no-tags origin "refs/heads/$ref:refs/remotes/origin/$ref"
+          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" "origin/$ref"; then
+            echo "Sync PR #$number ($ref) already contains upstream $UPSTREAM_SHA; nothing to do."
+            exit 0
+          fi
+          # Comment once per upstream commit, so reruns don't pile up comments.
+          marker="<!-- sync-upstream:$UPSTREAM_SHA -->"
+          seen=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$number/comments?per_page=100" \
+            --jq ".[] | select(.body | contains(\"$marker\")) | .id" | head -n 1)
+          if [ -n "$seen" ]; then
+            echo "Already commented on #$number about $UPSTREAM_SHA."
+            exit 0
+          fi
+          body="$marker
+          Upstream \`$UPSTREAM_BRANCH\` has moved on to \`$UPSTREAM_SHA\` since this PR was opened, so the weekly sync did not open another one.
 
-      - name: Merge upstream into a sync branch
+          Merge or close this PR, then run the **Sync from Upstream** workflow again to pick up the newer upstream commits.
+
+          Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh api "repos/$GITHUB_REPOSITORY/issues/$number/comments" -f body="$body" > /dev/null
+          echo "Commented on open sync PR #$number."
+
+      - name: Merge upstream into the sync branch
         id: merge
-        if: steps.check.outputs.up_to_date == 'false' && steps.open_pr.outputs.skip == 'false'
+        if: steps.check.outputs.up_to_date == 'false' && steps.open_pr.outputs.found == 'false'
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          branch="sync/upstream-$(date -u +%Y-%m-%d)"
+          branch="${BRANCH_PREFIX}${TODAY}"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
-          git checkout -b "$branch"
+          # Same-day rerun: reuse the branch an earlier run already pushed.
+          if git fetch --no-tags origin "refs/heads/$branch:refs/remotes/origin/$branch" 2> /dev/null; then
+            echo "Reusing existing remote branch $branch."
+            git checkout -B "$branch" "origin/$branch"
+          else
+            git checkout -b "$branch"
+          fi
+          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
+            echo "$branch already contains upstream $UPSTREAM_SHA; skipping the merge."
+            echo "result=clean" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if git merge --no-edit "upstream/$UPSTREAM_BRANCH" \
               -m "Merge upstream MemPalace/mempalace $UPSTREAM_BRANCH (${UPSTREAM_SHA:0:12}) into $BASE_BRANCH"; then
-            echo "clean=true" >> "$GITHUB_OUTPUT"
+            echo "result=clean" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+          git merge --abort || true
+          if [ -s "$RUNNER_TEMP/conflicts.txt" ]; then
+            echo "result=conflict" >> "$GITHUB_OUTPUT"
           else
-            echo "clean=false" >> "$GITHUB_OUTPUT"
-            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
-            git merge --abort
+            echo "result=error" >> "$GITHUB_OUTPUT"
+            echo "::error::git merge failed without leaving conflicted files; see the log above."
           fi
 
       - name: Push the sync branch and open a PR into dev
-        if: steps.merge.outputs.clean == 'true'
+        if: steps.merge.outputs.result == 'clean'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
           BRANCH: ${{ steps.merge.outputs.branch }}
         run: |
-          git push origin "HEAD:refs/heads/$BRANCH"
+          if [ "$USING_APP" != "true" ] && \
+              [ -n "$(git diff --name-only "origin/$BASE_BRANCH" HEAD -- .github/workflows)" ]; then
+            echo "::error::This upstream merge changes files under .github/workflows/, which GITHUB_TOKEN may not push. Set the repository variable SYNC_APP_ID and the secret SYNC_APP_PRIVATE_KEY for a GitHub App with Workflows: read and write, then re-run."
+            exit 1
+          fi
+          if ! git push origin "HEAD:refs/heads/$BRANCH"; then
+            echo "::error::Pushing $BRANCH failed. If the error mentions workflows, set SYNC_APP_ID and SYNC_APP_PRIVATE_KEY for a GitHub App with Workflows: read and write."
+            exit 1
+          fi
+          if [ "$USING_APP" = "true" ]; then
+            ci_note="CI starts on this PR as usual."
+          else
+            ci_note="**CI has not run on this PR.** Pull requests created with \`GITHUB_TOKEN\` do not trigger other workflows. Push a commit to \`$BRANCH\`, or close and reopen this PR, to start CI."
+          fi
           body="Automated weekly merge of \`MemPalace/mempalace\` \`$UPSTREAM_BRANCH\` (\`$UPSTREAM_SHA\`) into \`$BASE_BRANCH\`.
 
           The merge applied without conflicts. Review the upstream changes before merging.
 
-          **CI has not run on this PR.** Pull requests created with \`GITHUB_TOKEN\` do not trigger other workflows. Push a commit to \`$BRANCH\`, or close and reopen this PR, to start CI."
-          gh api "repos/$GITHUB_REPOSITORY/pulls" \
-            -f head="$BRANCH" \
-            -f base="$BASE_BRANCH" \
-            -f title="Sync with upstream MemPalace $UPSTREAM_BRANCH ($(date -u +%Y-%m-%d))" \
-            -f body="$body"
+          $ci_note"
+          if ! gh api "repos/$GITHUB_REPOSITORY/pulls" \
+              -f head="$BRANCH" \
+              -f base="$BASE_BRANCH" \
+              -f title="Sync with upstream MemPalace $UPSTREAM_BRANCH ($TODAY)" \
+              -f body="$body" --jq '"Opened PR #\(.number)"'; then
+            if [ "$USING_APP" != "true" ]; then
+              echo "::error::Could not open the PR. With GITHUB_TOKEN, turn on Settings > Actions > General > 'Allow GitHub Actions to create and approve pull requests', or set up the GitHub App (SYNC_APP_ID / SYNC_APP_PRIVATE_KEY). The branch $BRANCH is pushed; a re-run reuses it."
+            else
+              echo "::error::Could not open the PR. The branch $BRANCH is pushed; a re-run reuses it."
+            fi
+            exit 1
+          fi
+
+      - name: Close the conflict issue after a clean sync
+        if: steps.check.outputs.up_to_date == 'true' || steps.merge.outputs.result == 'clean'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            --jq ".[] | select(.pull_request == null and .title == \"$ISSUE_TITLE\") | .number" \
+            | while read -r number; do
+                gh api "repos/$GITHUB_REPOSITORY/issues/$number/comments" \
+                  -f body="Upstream \`$UPSTREAM_SHA\` now merges cleanly (run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Closing." > /dev/null
+                gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -f state=closed -f state_reason=completed > /dev/null
+                echo "Closed issue #$number"
+              done
 
       - name: Open or update the conflict issue
-        if: steps.merge.outputs.clean == 'false'
+        if: steps.merge.outputs.result == 'conflict'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.GITHUB_TOKEN }}
         run: |
           files=$(sed 's/^/- `/; s/$/`/' "$RUNNER_TEMP/conflicts.txt")
           body="The weekly merge of \`MemPalace/mempalace\` \`$UPSTREAM_BRANCH\` (\`$UPSTREAM_SHA\`) into \`$BASE_BRANCH\` stopped on conflicts in these files:
 
           $files
 
-          Merge it by hand on a \`sync/upstream-<date>\` branch off \`$BASE_BRANCH\` and open a PR into \`$BASE_BRANCH\`.
+          Merge it by hand on a \`${BRANCH_PREFIX}<date>\` branch off \`$BASE_BRANCH\` and open a PR into \`$BASE_BRANCH\`. The next clean sync closes this issue.
 
           Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          number=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
-            --jq "[.[] | select(.pull_request == null and .title == \"$ISSUE_TITLE\")][0].number // empty")
+          number=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+            --jq ".[] | select(.pull_request == null and .title == \"$ISSUE_TITLE\") | .number" | head -n 1)
           if [ -n "$number" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$number" -f body="$body" > /dev/null
             echo "Updated issue #$number"
@@ -130,8 +251,14 @@ jobs:
             echo "Opened a new issue"
           fi
 
-      - name: Fail on conflicts
-        if: steps.merge.outputs.clean == 'false'
+      - name: Fail on conflicts or merge errors
+        if: steps.merge.outputs.result == 'conflict' || steps.merge.outputs.result == 'error'
+        env:
+          RESULT: ${{ steps.merge.outputs.result }}
         run: |
-          echo "::error::Upstream merge has conflicts; see the '$ISSUE_TITLE' issue."
+          if [ "$RESULT" = "conflict" ]; then
+            echo "::error::Upstream merge has conflicts; see the '$ISSUE_TITLE' issue."
+          else
+            echo "::error::Upstream merge failed for a reason other than conflicts; see the merge step's log."
+          fi
           exit 1
