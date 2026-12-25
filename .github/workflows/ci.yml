@@ -16,15 +16,15 @@ on:
   # closes that dead-end.
   workflow_dispatch:
 
-# Cost note (agent-settings#595): windows-latest bills ~2x. Skip pull_request
-# when head_ref == 'dev' so a long-lived promotion PR does not double-bill the
-# same commit already covered by push. Concurrency keyed on PR number collapses
-# synchronize storms.
+# Skip pull_request when head_ref == 'dev' so a long-lived promotion PR does not
+# re-test the same commit already covered by push. Concurrency keyed on PR number
+# collapses synchronize storms.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# Runners: self-hosted only (owner's decision, 2026-12-24). This repo is public, so
+# Runners: self-hosted Linux only (owner's decision, 2026-12-25). There are no Windows
+# or macOS jobs, so nothing here tests those systems. This repo is public, so
 # pull_request jobs run only for branches in this repo, never for outside forks,
 # which must not reach a self-hosted machine.
 permissions:
@@ -46,29 +46,6 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: python -m pytest tests/ -v --ignore=tests/benchmarks --cov=mempalace --cov-report=term-missing --cov-fail-under=80 --durations=10
 
-  test-windows:
-    if: github.event_name != 'pull_request' || (github.head_ref != 'dev' && github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, windows, mempalace]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
-          cache: 'pip'
-      - run: pip install -e ".[dev]"
-      - run: python -m pytest tests/ -v --ignore=tests/benchmarks --cov=mempalace --cov-report=term-missing --cov-fail-under=80 --durations=10
-
-  test-macos:
-    if: github.event_name != 'pull_request' || (github.head_ref != 'dev' && github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, macos, mempalace]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
-          cache: 'pip'
-      - run: pip install -e ".[dev]"
-      - run: python -m pytest tests/ -v --ignore=tests/benchmarks --cov=mempalace --cov-report=term-missing --cov-fail-under=80 --durations=10
   lint:
     if: github.event_name != 'pull_request' || (github.head_ref != 'dev' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, linux, mempalace]
