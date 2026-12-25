@@ -8,6 +8,13 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 RUNNER = ["self-hosted", "linux", "mempalace"]
 SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
+# Compared whole, because a loosened condition could still contain SAME_REPO.
+FORK_GUARDS = {
+    f"github.event_name != 'pull_request' || {SAME_REPO}",
+    f"github.event_name != 'pull_request' || (github.head_ref != 'dev' && {SAME_REPO})",
+}
+# Outsiders can set off other events (comments, reviews), which need their own thought.
+TRIGGERS = {"push", "pull_request", "schedule", "workflow_dispatch"}
 
 JOBS = [
     pytest.param(spec, job, id=f"{path.name}:{name}")
@@ -33,6 +40,6 @@ def test_job_runs_on_the_self_hosted_linux_runner(spec, job):
 
 @pytest.mark.parametrize("spec, job", JOBS)
 def test_pull_request_job_skips_outside_forks(spec, job):
-    assert "pull_request_target" not in triggers(spec)
+    assert triggers(spec) <= TRIGGERS
     if "pull_request" in triggers(spec):
-        assert SAME_REPO in job.get("if", "")
+        assert job.get("if") in FORK_GUARDS
